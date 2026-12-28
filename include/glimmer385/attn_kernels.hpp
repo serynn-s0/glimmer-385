@@ -56,12 +56,14 @@ struct GlobalKvCacheView {
 };
 
 // Fixed-size sliding-window BF16 ring-buffer KV cache view (39 layers: l % 4 != 3).
-//   k, v : [window, n_kv_heads, head_dim] __hip_bfloat16 (window must be power of 2, e.g. 2048)
+//   k, v : [ring_capacity, n_kv_heads, head_dim] __hip_bfloat16
+//   ring_capacity defaults to window when <= 0; must be a power of 2 >= window.
 struct SlidingKvCacheView {
     int window = kGlimmerSwaWindow;
     int n_kv_heads = kGlimmerNumKvHeads;
     __hip_bfloat16* k = nullptr;
     __hip_bfloat16* v = nullptr;
+    int ring_capacity = 0;
 };
 
 // -----------------------------------------------------------------------------
@@ -123,7 +125,8 @@ hipError_t qk_norm_rope_kv_write_bf16(
     float qk_scale_factor = kGlimmerQkScaleFactor,
     float rms_eps = kGlimmerRmsEps,
     int qkv_gate_stride = 0,
-    hipStream_t stream = nullptr);
+    hipStream_t stream = nullptr,
+    const int32_t* d_start_pos = nullptr);
 
 // -----------------------------------------------------------------------------
 // A3: Online-softmax FlashAttention2 + Fused Sigmoid Gate + Dynamic Per-Token
@@ -155,7 +158,7 @@ inline constexpr size_t flash_attn_sliding_workspace_bytes(
     int head_dim = kGlimmerHeadDim) {
     if (M <= 0 || q_dim <= 0) return 0u;
     const size_t gated_bytes = static_cast<size_t>(M) * static_cast<size_t>(q_dim) * sizeof(__hip_bfloat16);
-    if (M > 16 || num_splits <= 1) return gated_bytes;
+    if (num_splits <= 1) return gated_bytes;
     const int n_q_heads = q_dim / head_dim;
     const size_t po_bytes = static_cast<size_t>(M) * static_cast<size_t>(n_q_heads) *
                             static_cast<size_t>(num_splits) * static_cast<size_t>(head_dim) * sizeof(float);
@@ -230,7 +233,9 @@ hipError_t flash_attn_sliding_gated_quant_i8(
     int group_size = 256,
     float kq_scale = kGlimmerKqScale,
     __hip_bfloat16* attn_gated_out = nullptr,
-    hipStream_t stream = nullptr);
+    hipStream_t stream = nullptr,
+    int num_splits = 0,
+    const int32_t* d_start_pos = nullptr);
 
 // Global NoPE (FQ4_GS32 or Q8_GS32) FlashDecoding (Split-KV for M <= 16) + sigmoid(gate)
 // + INT8 quant epilogue.
@@ -255,7 +260,8 @@ hipError_t flash_attn_global_gated_quant_i8(
     int num_splits = 0,
     float kq_scale = kGlimmerKqScale,
     __hip_bfloat16* attn_gated_out = nullptr,
-    hipStream_t stream = nullptr);
+    hipStream_t stream = nullptr,
+    const int32_t* d_start_pos = nullptr);
 
 // -----------------------------------------------------------------------------
 // A4: Fused Post-Norm + Residual Add (BF16).

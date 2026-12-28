@@ -113,6 +113,8 @@ __global__ void dflash2_inject_kv_d128_kernel(
     int window_mask,
     int start_pos,
     int n_kv_heads,
+    int k_stride,
+    int v_stride,
     float rope_theta,
     float rms_eps) {
     const int h = blockIdx.x;
@@ -121,8 +123,8 @@ __global__ void dflash2_inject_kv_d128_kernel(
     const int pos = start_pos + m;
     const int slot = pos & window_mask;
 
-    const __hip_bfloat16* ksrc = k_in + (static_cast<int64_t>(m) * n_kv_heads + h) * 128;
-    const __hip_bfloat16* vsrc = v_in + (static_cast<int64_t>(m) * n_kv_heads + h) * 128;
+    const __hip_bfloat16* ksrc = k_in + static_cast<int64_t>(m) * k_stride + h * 128;
+    const __hip_bfloat16* vsrc = v_in + static_cast<int64_t>(m) * v_stride + h * 128;
     __hip_bfloat16* kdst = swa_k + (static_cast<int64_t>(slot) * n_kv_heads + h) * 128;
     __hip_bfloat16* vdst = swa_v + (static_cast<int64_t>(slot) * n_kv_heads + h) * 128;
 
@@ -180,17 +182,21 @@ __global__ void dflash2_block_qk_prep_d128_kernel(
     int block_start_pos,
     int n_q_heads,
     int n_kv_heads,
+    int q_stride,
+    int k_stride,
     float rope_theta,
-    float rms_eps) {
+    float rms_eps,
+    const int32_t* d_block_start_pos) {
     const int hb = blockIdx.x;
     const int p = blockIdx.y;
     const int lane = threadIdx.x;
-    const int pos = block_start_pos + p;
+    const int pos = (d_block_start_pos ? *d_block_start_pos : block_start_pos) + p;
 
     const bool is_q = (hb < n_q_heads);
     const int h = is_q ? hb : (hb - n_q_heads);
     const int n_h = is_q ? n_q_heads : n_kv_heads;
-    const __hip_bfloat16* src = (is_q ? q_in : k_in) + (static_cast<int64_t>(p) * n_h + h) * 128;
+    const int in_stride = is_q ? q_stride : k_stride;
+    const __hip_bfloat16* src = (is_q ? q_in : k_in) + static_cast<int64_t>(p) * in_stride + h * 128;
     const __hip_bfloat16* norm_w = is_q ? q_norm_weight : k_norm_weight;
     __hip_bfloat16* dst = (is_q ? q_ready : k_ready) + (static_cast<int64_t>(p) * n_h + h) * 128;
 
@@ -237,15 +243,19 @@ __global__ void dflash2_write_block_kv_kernel(
     __hip_bfloat16* __restrict__ swa_v,
     int window_mask,
     int block_start_pos,
-    int n_kv_heads) {
+    int n_kv_heads,
+    int v_stride,
+    const int32_t* d_block_start_pos) {
     const int h = blockIdx.x;
     const int p = blockIdx.y;
     const int d0 = threadIdx.x << 3;  // 16 threads x 8 bf16 = 128 dims
-    const int slot = (block_start_pos + p) & window_mask;
-    const int64_t src_off = (static_cast<int64_t>(p) * n_kv_heads + h) * 128 + d0;
+    const int eff_start = d_block_start_pos ? *d_block_start_pos : block_start_pos;
+    const int slot = (eff_start + p) & window_mask;
+    const int64_t k_src_off = (static_cast<int64_t>(p) * n_kv_heads + h) * 128 + d0;
+    const int64_t v_src_off = static_cast<int64_t>(p) * v_stride + h * 128 + d0;
     const int64_t dst_off = (static_cast<int64_t>(slot) * n_kv_heads + h) * 128 + d0;
-    *reinterpret_cast<uint4*>(swa_k + dst_off) = *reinterpret_cast<const uint4*>(k_ready + src_off);
-    *reinterpret_cast<uint4*>(swa_v + dst_off) = *reinterpret_cast<const uint4*>(v_in + src_off);
+    *reinterpret_cast<uint4*>(swa_k + dst_off) = *reinterpret_cast<const uint4*>(k_ready + k_src_off);
+    *reinterpret_cast<uint4*>(swa_v + dst_off) = *reinterpret_cast<const uint4*>(v_in + v_src_off);
 }
 
 // -----------------------------------------------------------------------------
@@ -274,7 +284,11 @@ __global__ __launch_bounds__(128, 1) void dflash2_block_attn_mw_bf16_d128_kernel
     int ctx_len,
     int n_q_heads,
     int n_kv_heads,
-    int num_splits) {
+    int v_blk_stride,
+    int num_splits,
+    float kq_scale,
+    const int32_t* d_block_start_pos,
+    const int32_t* d_ctx_len) {
     constexpr int NW = 4;
     constexpr int BK = 32;
     constexpr int Q_STRIDE = 136;
@@ -300,15 +314,17 @@ __global__ __launch_bounds__(128, 1) void dflash2_block_attn_mw_bf16_d128_kernel
     const int b0 = b_group * (NW * 4) + warp * 4;
     const int m_count = min(4, max(0, block_size - b0));
 
-    const int ctx_min_pos = max(0, max(block_start_pos - ctx_len,
-                                       block_start_pos + b_group * (NW * 4) - (window - 1)));
-    const int ctx_max_pos = block_start_pos - 1;
+    const int eff_start_pos = d_block_start_pos ? *d_block_start_pos : block_start_pos;
+    const int eff_ctx_len = d_ctx_len ? *d_ctx_len : ctx_len;
+    const int ctx_min_pos = max(0, max(eff_start_pos - eff_ctx_len,
+                                       eff_start_pos + b_group * (NW * 4) - (window - 1)));
+    const int ctx_max_pos = eff_start_pos - 1;
     const int ctx_span = max(0, ctx_max_pos - ctx_min_pos + 1);
     const int tot_span = ctx_span + block_size;
     const int chunk = SPLIT_KV ? ((tot_span + num_splits - 1) / num_splits) : tot_span;
     const int s_idx_beg = SPLIT_KV ? (split_id * chunk) : 0;
     const int s_idx_end = SPLIT_KV ? min(tot_span, s_idx_beg + chunk) : tot_span;
-    const float scale_log2e = (1.0f / sqrtf(128.0f)) * kDFlash2Log2e;
+    const float scale_log2e = kq_scale * kDFlash2Log2e;
 
     for (int q_off = 0; q_off < gqa_ratio; q_off += 4) {
         const int n_qh = min(4, gqa_ratio - q_off);
@@ -361,8 +377,9 @@ __global__ __launch_bounds__(128, 1) void dflash2_block_attn_mw_bf16_d128_kernel
                     } else {
                         const int bi = jj - ctx_span;
                         const __hip_bfloat16* blk = is_v ? v_blk : k_blk;
+                        const int64_t bstride = is_v ? v_blk_stride : (n_kv_heads * 128);
                         raw = *reinterpret_cast<const uint4*>(
-                            blk + (static_cast<int64_t>(bi) * n_kv_heads + kv_h) * 128 + d0);
+                            blk + static_cast<int64_t>(bi) * bstride + kv_h * 128 + d0);
                     }
                 }
                 if (!is_v) {
@@ -388,14 +405,14 @@ __global__ __launch_bounds__(128, 1) void dflash2_block_attn_mw_bf16_d128_kernel
 
                 const int jj0 = j + lm;
                 const int jj1 = j + 16 + lm;
-                const int kp0 = (jj0 < ctx_span) ? (ctx_min_pos + jj0) : (block_start_pos + jj0 - ctx_span);
-                const int kp1 = (jj1 < ctx_span) ? (ctx_min_pos + jj1) : (block_start_pos + jj1 - ctx_span);
+                const int kp0 = (jj0 < ctx_span) ? (ctx_min_pos + jj0) : (eff_start_pos + jj0 - ctx_span);
+                const int kp1 = (jj1 < ctx_span) ? (ctx_min_pos + jj1) : (eff_start_pos + jj1 - ctx_span);
 
                 float alpha_row[8];
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
                     const int r = lg + 2 * i;
-                    const int q_pos_r = block_start_pos + b0 + (r >> 2);
+                    const int q_pos_r = eff_start_pos + b0 + (r >> 2);
                     const bool v0 = (lm < j_count) && (kp0 >= q_pos_r - (window - 1));
                     const bool v1 = (lm + 16 < j_count) && (kp1 >= q_pos_r - (window - 1));
                     const float sc0 = v0 ? S0[i] : -INFINITY;
@@ -433,6 +450,7 @@ __global__ __launch_bounds__(128, 1) void dflash2_block_attn_mw_bf16_d128_kernel
                     #pragma unroll
                     for (int i = 0; i < 8; ++i) O_acc[nt][i] *= alpha_row[i];
                 }
+                __builtin_amdgcn_wave_barrier();
                 const df_bf16x16 pv0 = *reinterpret_cast<const df_bf16x16*>(&P_smem[warp][lm][0]);
                 const df_bf16x16 pv1 = *reinterpret_cast<const df_bf16x16*>(&P_smem[warp][lm][16]);
                 #pragma unroll
@@ -945,7 +963,8 @@ __global__ void dflash2_selector_score_kernel(
     int rank,
     int top_k,
     bool softcap_post,
-    float softcap) {
+    float softcap,
+    const int32_t* d_anchor_token) {
     const int p = blockIdx.x;
     const int pos = blockIdx.y;
     const int lane = threadIdx.x;
@@ -956,8 +975,9 @@ __global__ void dflash2_selector_score_kernel(
         return;
     }
 
+    const int32_t eff_anchor = d_anchor_token ? *d_anchor_token : anchor_token;
     const int32_t prev_id = (pos == 1)
-        ? anchor_token
+        ? eff_anchor
         : cand_ids[static_cast<int64_t>(pos - 1) * top_k + p];
     const __hip_bfloat16* prev_vec = prev_codebook + static_cast<int64_t>(prev_id) * rank;
     const float* gate_vec = gate + static_cast<int64_t>(pos) * rank;
@@ -1087,17 +1107,22 @@ hipError_t dflash2_inject_kv_bf16(
     int head_dim,
     float rope_theta,
     float rms_eps,
-    hipStream_t stream) {
+    hipStream_t stream,
+    int k_stride,
+    int v_stride) {
+    const int ring_cap = (kv_swa.ring_capacity > 0) ? kv_swa.ring_capacity : kv_swa.window;
     if (!k_in || !v_in || !kv_swa.k || !kv_swa.v ||
         M <= 0 || start_pos < 0 || n_kv_heads <= 0 || head_dim != 128 ||
         kv_swa.n_kv_heads != n_kv_heads || kv_swa.window <= 0 ||
-        (kv_swa.window & (kv_swa.window - 1)) != 0 || M > kv_swa.window) {
+        ring_cap < kv_swa.window || (ring_cap & (ring_cap - 1)) != 0 || M > ring_cap) {
         return hipErrorInvalidValue;
     }
+    const int ks = (k_stride > 0) ? k_stride : (n_kv_heads * head_dim);
+    const int vs = (v_stride > 0) ? v_stride : (n_kv_heads * head_dim);
     dim3 grid(n_kv_heads, M);
     dflash2_inject_kv_d128_kernel<<<grid, 32, 0, stream>>>(
-        k_in, v_in, k_norm_weight, kv_swa.k, kv_swa.v, kv_swa.window - 1,
-        start_pos, n_kv_heads, rope_theta, rms_eps);
+        k_in, v_in, k_norm_weight, kv_swa.k, kv_swa.v, ring_cap - 1,
+        start_pos, n_kv_heads, ks, vs, rope_theta, rms_eps);
     return hipGetLastError();
 }
 
@@ -1121,23 +1146,43 @@ hipError_t dflash2_block_attn_bf16(
     float kq_scale,
     float rms_eps,
     bool write_block_kv,
-    hipStream_t stream) {
+    hipStream_t stream,
+    int q_stride,
+    int k_stride,
+    int v_stride,
+    int num_splits,
+    const int32_t* d_block_start_pos,
+    const int32_t* d_ctx_len) {
+    const int ring_cap = (kv_swa.ring_capacity > 0) ? kv_swa.ring_capacity : kv_swa.window;
     if (!q_in || !k_in || !v_in || !kv_swa.k || !kv_swa.v || !attn_out || !workspace ||
-        block_size <= 0 || block_start_pos < 0 || ctx_len < 0 ||
+        block_size <= 0 || (!d_block_start_pos && block_start_pos < 0) || (!d_ctx_len && ctx_len < 0) ||
         n_q_heads <= 0 || n_kv_heads <= 0 || head_dim != 128 ||
         (n_q_heads % n_kv_heads) != 0 || kv_swa.n_kv_heads != n_kv_heads ||
-        kv_swa.window <= 0 || (kv_swa.window & (kv_swa.window - 1)) != 0 ||
-        block_size > kv_swa.window) {
+        kv_swa.window <= 0 || ring_cap < kv_swa.window || (ring_cap & (ring_cap - 1)) != 0 ||
+        block_size > ring_cap) {
         return hipErrorInvalidValue;
     }
-    (void)kq_scale;
     const size_t min_need = dflash2_block_attn_workspace_bytes(block_size, n_q_heads, n_kv_heads, head_dim, 1);
     if (workspace_bytes < min_need) return hipErrorInvalidValue;
 
     int splits = 1;
-    const int want = dflash2_attn_default_num_splits(ctx_len);
-    const size_t split_need = dflash2_block_attn_workspace_bytes(block_size, n_q_heads, n_kv_heads, head_dim, want);
-    if (want > 1 && workspace_bytes >= split_need) splits = want;
+    if (num_splits > 0) {
+        const size_t split_need = dflash2_block_attn_workspace_bytes(block_size, n_q_heads, n_kv_heads, head_dim, num_splits);
+        if (workspace_bytes < split_need) return hipErrorInvalidValue;
+        splits = num_splits;
+    } else {
+        const int want = dflash2_attn_default_num_splits(d_ctx_len ? kv_swa.window : ctx_len);
+        const size_t split_need = dflash2_block_attn_workspace_bytes(block_size, n_q_heads, n_kv_heads, head_dim, want);
+        if (want > 1 && workspace_bytes >= split_need) splits = want;
+    }
+
+    const int qs = (q_stride > 0) ? q_stride : (n_q_heads * head_dim);
+    const int ks = (k_stride > 0) ? k_stride : (n_kv_heads * head_dim);
+    const int vs = (v_stride > 0) ? v_stride : (n_kv_heads * head_dim);
+    if (qs < n_q_heads * head_dim || ks < n_kv_heads * head_dim ||
+        vs < n_kv_heads * head_dim || (vs & 7) != 0) {
+        return hipErrorInvalidValue;
+    }
 
     uint8_t* ws = reinterpret_cast<uint8_t*>(workspace);
     const size_t q_aligned = (static_cast<size_t>(block_size) * n_q_heads * head_dim * sizeof(__hip_bfloat16) + 15u) & ~size_t(15u);
@@ -1155,7 +1200,7 @@ hipError_t dflash2_block_attn_bf16(
     dim3 prep_grid(n_q_heads + n_kv_heads, block_size);
     dflash2_block_qk_prep_d128_kernel<<<prep_grid, 32, 0, stream>>>(
         q_in, k_in, q_norm_weight, k_norm_weight,
-        q_ready, k_ready, block_start_pos, n_q_heads, n_kv_heads, rope_theta, rms_eps);
+        q_ready, k_ready, block_start_pos, n_q_heads, n_kv_heads, qs, ks, rope_theta, rms_eps, d_block_start_pos);
     hipError_t err = hipGetLastError();
     if (err != hipSuccess) return err;
 
@@ -1163,13 +1208,13 @@ hipError_t dflash2_block_attn_bf16(
     if (splits > 1) {
         dflash2_block_attn_mw_bf16_d128_kernel<true><<<attn_grid, 128, 0, stream>>>(
             q_ready, k_ready, v_in, kv_swa.k, kv_swa.v, attn_out, partial_O, partial_ml,
-            kv_swa.window, kv_swa.window - 1, block_size, block_start_pos,
-            ctx_len, n_q_heads, n_kv_heads, splits);
+            kv_swa.window, ring_cap - 1, block_size, block_start_pos,
+            ctx_len, n_q_heads, n_kv_heads, vs, splits, kq_scale, d_block_start_pos, d_ctx_len);
     } else {
         dflash2_block_attn_mw_bf16_d128_kernel<false><<<attn_grid, 128, 0, stream>>>(
             q_ready, k_ready, v_in, kv_swa.k, kv_swa.v, attn_out, nullptr, nullptr,
-            kv_swa.window, kv_swa.window - 1, block_size, block_start_pos,
-            ctx_len, n_q_heads, n_kv_heads, 1);
+            kv_swa.window, ring_cap - 1, block_size, block_start_pos,
+            ctx_len, n_q_heads, n_kv_heads, vs, 1, kq_scale, d_block_start_pos, d_ctx_len);
     }
     err = hipGetLastError();
     if (err != hipSuccess) return err;
@@ -1186,7 +1231,7 @@ hipError_t dflash2_block_attn_bf16(
     if (write_block_kv) {
         dim3 wgrid(n_kv_heads, block_size);
         dflash2_write_block_kv_kernel<<<wgrid, 16, 0, stream>>>(
-            k_ready, v_in, kv_swa.k, kv_swa.v, kv_swa.window - 1, block_start_pos, n_kv_heads);
+            k_ready, v_in, kv_swa.k, kv_swa.v, ring_cap - 1, block_start_pos, n_kv_heads, vs, d_block_start_pos);
         err = hipGetLastError();
         if (err != hipSuccess) return err;
     }
@@ -1213,13 +1258,14 @@ hipError_t dflash2_selector_lattice(
     int top_k,
     bool softcap_post,
     float softcap,
-    hipStream_t stream) {
+    hipStream_t stream,
+    const int32_t* d_anchor_token) {
     if (!logits || !hidden || !hidden_proj || !prev_codebook || !next_codebook ||
         !cand_ids || !cand_unary || !scores || !workspace ||
         block_size <= 0 || block_size > kDFlash2BlockSize ||
         vocab_size <= 0 || hidden_size <= 0 || rank <= 0 ||
         top_k <= 0 || top_k > 32 || top_k > vocab_size ||
-        anchor_token < 0 || anchor_token >= vocab_size) {
+        (!d_anchor_token && (anchor_token < 0 || anchor_token >= vocab_size))) {
         return hipErrorInvalidValue;
     }
     if (block_size == 1) {
@@ -1267,7 +1313,7 @@ hipError_t dflash2_selector_lattice(
     dim3 sc_grid(top_k, block_size);
     dflash2_selector_score_kernel<<<sc_grid, 32, 0, stream>>>(
         cand_ids, cand_unary, gate, prev_codebook, next_codebook,
-        anchor_token, scores, rank, top_k, softcap_post, softcap);
+        anchor_token, scores, rank, top_k, softcap_post, softcap, d_anchor_token);
     err = hipGetLastError();
     if (err != hipSuccess) return err;
 

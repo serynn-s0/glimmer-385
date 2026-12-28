@@ -290,13 +290,14 @@ __global__ void qk_norm_rope_kv_write_d128_kernel(
     float rope_theta,
     float qk_scale_factor,
     float rms_eps,
-    int qkv_gate_stride) {
+    int qkv_gate_stride,
+    const int32_t* d_start_pos) {
     __shared__ float smem[2];
     const int head_block = blockIdx.x;
     const int m = blockIdx.y;
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
-    const int pos = start_pos + m;
+    const int pos = (d_start_pos ? *d_start_pos : start_pos) + m;
     const int q_dim = n_q_heads * 128;
     const int kv_dim = n_kv_heads * 128;
 
@@ -544,6 +545,7 @@ __device__ __forceinline__ void wmma_step_bf16_16x16(
         }
     }
 
+    __builtin_amdgcn_wave_barrier();
     const bf16x16 p_vec = *reinterpret_cast<const bf16x16*>(&P_smem[lm][0]);
     #pragma unroll
     for (int nt = 0; nt < 8; ++nt) {
@@ -619,6 +621,7 @@ __device__ __forceinline__ void wmma_step_f16_16x16(
         }
     }
 
+    __builtin_amdgcn_wave_barrier();
     const f16x16 p_vec = *reinterpret_cast<const f16x16*>(&P_smem[lm][0]);
     #pragma unroll
     for (int nt = 0; nt < 8; ++nt) {
@@ -797,7 +800,8 @@ __global__ __launch_bounds__(256, 1) void flash_attn_sliding_mw_bf16_d128_kernel
     int n_q_heads,
     int n_kv_heads,
     int num_splits,
-    float kq_scale) {
+    float kq_scale,
+    const int32_t* d_start_pos) {
     constexpr int NW = 8;
     constexpr int BK = 32;
     constexpr int Q_STRIDE = 136;
@@ -822,11 +826,12 @@ __global__ __launch_bounds__(256, 1) void flash_attn_sliding_mw_bf16_d128_kernel
     const int m_count = min(NW, M - m0);
     if (m_count <= 0) return;
 
+    const int eff_start_pos = d_start_pos ? *d_start_pos : start_pos;
     const int my_m = m0 + warp;
     const bool m_valid = (warp < m_count);
-    const int my_q_pos = m_valid ? (start_pos + my_m) : (start_pos + m0);
-    const int first_pos = start_pos + m0;
-    const int last_pos = start_pos + m0 + m_count - 1;
+    const int my_q_pos = m_valid ? (eff_start_pos + my_m) : (eff_start_pos + m0);
+    const int first_pos = eff_start_pos + m0;
+    const int last_pos = eff_start_pos + m0 + m_count - 1;
     const int kv_lo_all = max(0, first_pos - (window - 1));
     const int kv_hi_all = last_pos + 1;
     const int kv_span = kv_hi_all - kv_lo_all;
@@ -936,7 +941,8 @@ __global__ void flash_attn_sliding_m1_bf16_d128_kernel(
     int n_q_heads,
     int n_kv_heads,
     int num_splits,
-    float kq_scale) {
+    float kq_scale,
+    const int32_t* d_start_pos = nullptr) {
     constexpr int BK = 32;
     constexpr int Q_STRIDE = 136;
     constexpr int K_STRIDE = 136;
@@ -958,7 +964,7 @@ __global__ void flash_attn_sliding_m1_bf16_d128_kernel(
     const int split_id = blockIdx.x;
     const int kv_h = blockIdx.z;
     const int gqa_ratio = n_q_heads / n_kv_heads;
-    const int q_pos = start_pos;
+    const int q_pos = d_start_pos ? *d_start_pos : start_pos;
     const int kv_lo_all = max(0, q_pos - (window - 1));
     const int kv_hi_all = q_pos + 1;
     const int kv_span = kv_hi_all - kv_lo_all;
@@ -1043,7 +1049,8 @@ __global__ void flash_attn_sliding_m1_bf16_d128_kernel(
                     #pragma unroll
                     for (int i = 0; i < 8; ++i) O_acc[nt][i] *= alpha_smem[lg + 2 * i];
                 }
-                const bf16x16 p_vec = *reinterpret_cast<const bf16x16*>(&P_smem[lm][0]);
+                __builtin_amdgcn_wave_barrier();
+    const bf16x16 p_vec = *reinterpret_cast<const bf16x16*>(&P_smem[lm][0]);
                 const int base_nt = warp * 4;
                 #pragma unroll
                 for (int nt = 0; nt < 4; ++nt) {
@@ -1117,7 +1124,8 @@ __global__ __launch_bounds__(256, 1) void flash_attn_global_mw_f16_d128_kernel(
     int n_q_heads,
     int n_kv_heads,
     int num_splits,
-    float kq_scale) {
+    float kq_scale,
+    const int32_t* d_start_pos) {
     constexpr int NW = 8;
     constexpr int BK = 32;
     constexpr int Q_STRIDE = 136;
@@ -1142,10 +1150,11 @@ __global__ __launch_bounds__(256, 1) void flash_attn_global_mw_f16_d128_kernel(
     const int m_count = min(NW, M - m0);
     if (m_count <= 0) return;
 
+    const int eff_start_pos = d_start_pos ? *d_start_pos : start_pos;
     const int my_m = m0 + warp;
     const bool m_valid = (warp < m_count);
-    const int my_q_pos = m_valid ? (start_pos + my_m) : (start_pos + m0);
-    const int last_pos = start_pos + m0 + m_count - 1;
+    const int my_q_pos = m_valid ? (eff_start_pos + my_m) : (eff_start_pos + m0);
+    const int last_pos = eff_start_pos + m0 + m_count - 1;
     const int kv_total = last_pos + 1;
     const int chunk = SPLIT_KV ? ((kv_total + num_splits - 1) / num_splits) : kv_total;
     const int s_begin = SPLIT_KV ? (split_id * chunk) : 0;
@@ -1251,7 +1260,8 @@ __global__ void flash_attn_global_m1_f16_d128_kernel(
     int n_q_heads,
     int n_kv_heads,
     int num_splits,
-    float kq_scale) {
+    float kq_scale,
+    const int32_t* d_start_pos = nullptr) {
     constexpr int BK = 32;
     constexpr int Q_STRIDE = 136;
     constexpr int K_STRIDE = 136;
@@ -1273,7 +1283,7 @@ __global__ void flash_attn_global_m1_f16_d128_kernel(
     const int split_id = blockIdx.x;
     const int kv_h = blockIdx.z;
     const int gqa_ratio = n_q_heads / n_kv_heads;
-    const int q_pos = start_pos;
+    const int q_pos = d_start_pos ? *d_start_pos : start_pos;
     const int kv_total = q_pos + 1;
     const int chunk = SPLIT_KV ? ((kv_total + num_splits - 1) / num_splits) : kv_total;
     const int s_begin = SPLIT_KV ? (split_id * chunk) : 0;
@@ -1358,7 +1368,8 @@ __global__ void flash_attn_global_m1_f16_d128_kernel(
                     #pragma unroll
                     for (int i = 0; i < 8; ++i) O_acc[nt][i] *= alpha_smem[lg + 2 * i];
                 }
-                const f16x16 p_vec = *reinterpret_cast<const f16x16*>(&P_smem[lm][0]);
+                __builtin_amdgcn_wave_barrier();
+    const f16x16 p_vec = *reinterpret_cast<const f16x16*>(&P_smem[lm][0]);
                 const int base_nt = warp * 4;
                 #pragma unroll
                 for (int nt = 0; nt < 4; ++nt) {
@@ -1651,8 +1662,9 @@ hipError_t qk_norm_rope_kv_write_bf16(
     float qk_scale_factor,
     float rms_eps,
     int qkv_gate_stride,
-    hipStream_t stream) {
-    if (!qkv_gate || !q_ready || M <= 0 || start_pos < 0 ||
+    hipStream_t stream,
+    const int32_t* d_start_pos) {
+    if (!qkv_gate || !q_ready || M <= 0 || (!d_start_pos && start_pos < 0) ||
         n_q_heads <= 0 || n_kv_heads <= 0 || head_dim != 128) {
         return hipErrorInvalidValue;
     }
@@ -1662,21 +1674,24 @@ hipError_t qk_norm_rope_kv_write_bf16(
 
     if (!is_global) {
         if (!kv_swa || !kv_swa->k || !kv_swa->v || kv_swa->window <= 0 ||
-            (kv_swa->window & (kv_swa->window - 1)) != 0 ||
-            kv_swa->n_kv_heads != n_kv_heads || M > kv_swa->window) {
+            kv_swa->n_kv_heads != n_kv_heads) {
+            return hipErrorInvalidValue;
+        }
+        const int ring_cap = (kv_swa->ring_capacity > 0) ? kv_swa->ring_capacity : kv_swa->window;
+        if (ring_cap < kv_swa->window || (ring_cap & (ring_cap - 1)) != 0 || M > ring_cap) {
             return hipErrorInvalidValue;
         }
         dim3 grid(n_q_heads + 2 * n_kv_heads, M);
         qk_norm_rope_kv_write_d128_kernel<<<grid, 64, 0, stream>>>(
-            qkv_gate, q_ready, kv_swa->k, kv_swa->v, kv_swa->window - 1,
+            qkv_gate, q_ready, kv_swa->k, kv_swa->v, ring_cap - 1,
             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0,
             start_pos, n_q_heads, n_kv_heads, false,
-            rope_theta, qk_scale_factor, rms_eps, stride);
+            rope_theta, qk_scale_factor, rms_eps, stride, d_start_pos);
     } else {
         if (!kv_glob || !kv_glob->k_packed || !kv_glob->v_packed ||
             !kv_glob->k_scale || !kv_glob->v_scale ||
             kv_glob->n_kv_heads != n_kv_heads ||
-            (start_pos + M) > kv_glob->capacity) {
+            (!d_start_pos && (start_pos + M) > kv_glob->capacity)) {
             return hipErrorInvalidValue;
         }
         if (kv_glob->format == GlobalKvFormat::FQ4_GS32 &&
@@ -1691,7 +1706,7 @@ hipError_t qk_norm_rope_kv_write_bf16(
             kv_glob->k_offset, kv_glob->v_offset,
             static_cast<int>(kv_glob->format),
             start_pos, n_q_heads, n_kv_heads, true,
-            0.0f, qk_scale_factor, rms_eps, stride);
+            0.0f, qk_scale_factor, rms_eps, stride, d_start_pos);
     }
     return hipGetLastError();
 }
@@ -1727,22 +1742,29 @@ hipError_t flash_attn_sliding_gated_quant_i8(
     int group_size,
     float kq_scale,
     __hip_bfloat16* attn_gated_out,
-    hipStream_t stream) {
+    hipStream_t stream,
+    int num_splits,
+    const int32_t* d_start_pos) {
     const int n_kv_heads = kv_swa.n_kv_heads;
     const int q_dim = n_q_heads * head_dim;
+    const int ring_cap = (kv_swa.ring_capacity > 0) ? kv_swa.ring_capacity : kv_swa.window;
     if (!q_ready || !kv_swa.k || !kv_swa.v || !gate || !x_scale || !workspace ||
-        M <= 0 || start_pos < 0 || n_q_heads <= 0 || n_kv_heads <= 0 ||
+        M <= 0 || (!d_start_pos && start_pos < 0) || n_q_heads <= 0 || n_kv_heads <= 0 ||
         head_dim != 128 || (n_q_heads % n_kv_heads) != 0 ||
-        kv_swa.window <= 0 || (kv_swa.window & (kv_swa.window - 1)) != 0) {
+        kv_swa.window <= 0 || ring_cap < kv_swa.window || (ring_cap & (ring_cap - 1)) != 0) {
         return hipErrorInvalidValue;
     }
     const size_t min_need = static_cast<size_t>(M) * static_cast<size_t>(q_dim) * sizeof(__hip_bfloat16);
     if (workspace_bytes < min_need) return hipErrorInvalidValue;
 
     const int g_stride = (gate_stride > 0) ? gate_stride : q_dim;
-    const int kv_len = min(start_pos + M, kv_swa.window);
+    const int kv_len = d_start_pos ? kv_swa.window : min(start_pos + M, kv_swa.window);
     int splits = 1;
-    if (M <= 16) {
+    if (num_splits > 0) {
+        const size_t split_need = flash_attn_sliding_workspace_bytes(M, q_dim, num_splits, head_dim);
+        if (workspace_bytes < split_need) return hipErrorInvalidValue;
+        splits = num_splits;
+    } else if (M <= 16) {
         const int want = flash_attn_sliding_default_num_splits(M, kv_len);
         const size_t split_need = flash_attn_sliding_workspace_bytes(M, q_dim, want, head_dim);
         if (want > 1 && workspace_bytes >= split_need) splits = want;
@@ -1767,26 +1789,26 @@ hipError_t flash_attn_sliding_gated_quant_i8(
         if (splits > 1) {
             flash_attn_sliding_m1_bf16_d128_kernel<true><<<grid, 64, 0, stream>>>(
                 q_ready, kv_swa.k, kv_swa.v, gate, partial_O, partial_ml, gated_buf,
-                kv_swa.window, kv_swa.window - 1, start_pos,
-                n_q_heads, n_kv_heads, splits, kq_scale);
+                kv_swa.window, ring_cap - 1, start_pos,
+                n_q_heads, n_kv_heads, splits, kq_scale, d_start_pos);
         } else {
             flash_attn_sliding_m1_bf16_d128_kernel<false><<<grid, 64, 0, stream>>>(
                 q_ready, kv_swa.k, kv_swa.v, gate, nullptr, nullptr, gated_buf,
-                kv_swa.window, kv_swa.window - 1, start_pos,
-                n_q_heads, n_kv_heads, 1, kq_scale);
+                kv_swa.window, ring_cap - 1, start_pos,
+                n_q_heads, n_kv_heads, 1, kq_scale, d_start_pos);
         }
     } else {
         dim3 grid(splits, (M + 7) / 8, n_kv_heads);
         if (splits > 1) {
             flash_attn_sliding_mw_bf16_d128_kernel<true><<<grid, 256, 0, stream>>>(
                 q_ready, kv_swa.k, kv_swa.v, gate, partial_O, partial_ml, gated_buf,
-                g_stride, kv_swa.window, kv_swa.window - 1, M, start_pos,
-                n_q_heads, n_kv_heads, splits, kq_scale);
+                g_stride, kv_swa.window, ring_cap - 1, M, start_pos,
+                n_q_heads, n_kv_heads, splits, kq_scale, d_start_pos);
         } else {
             flash_attn_sliding_mw_bf16_d128_kernel<false><<<grid, 256, 0, stream>>>(
                 q_ready, kv_swa.k, kv_swa.v, gate, nullptr, nullptr, gated_buf,
-                g_stride, kv_swa.window, kv_swa.window - 1, M, start_pos,
-                n_q_heads, n_kv_heads, 1, kq_scale);
+                g_stride, kv_swa.window, ring_cap - 1, M, start_pos,
+                n_q_heads, n_kv_heads, 1, kq_scale, d_start_pos);
         }
     }
     hipError_t err = hipGetLastError();
@@ -1824,21 +1846,22 @@ hipError_t flash_attn_global_gated_quant_i8(
     int num_splits,
     float kq_scale,
     __hip_bfloat16* attn_gated_out,
-    hipStream_t stream) {
+    hipStream_t stream,
+    const int32_t* d_start_pos) {
     const int n_kv_heads = kv_glob.n_kv_heads;
     const int q_dim = n_q_heads * head_dim;
     if (!q_ready || !kv_glob.k_packed || !kv_glob.v_packed ||
         !kv_glob.k_scale || !kv_glob.v_scale || !gate || !x_scale || !workspace ||
-        M <= 0 || start_pos < 0 || n_q_heads <= 0 || n_kv_heads <= 0 ||
+        M <= 0 || (!d_start_pos && start_pos < 0) || n_q_heads <= 0 || n_kv_heads <= 0 ||
         head_dim != 128 || (n_q_heads % n_kv_heads) != 0 ||
-        (start_pos + M) > kv_glob.capacity) {
+        (!d_start_pos && (start_pos + M) > kv_glob.capacity)) {
         return hipErrorInvalidValue;
     }
     if (kv_glob.format == GlobalKvFormat::FQ4_GS32 &&
         (!kv_glob.k_offset || !kv_glob.v_offset)) {
         return hipErrorInvalidValue;
     }
-    const int kv_len = start_pos + M;
+    const int kv_len = d_start_pos ? kv_glob.capacity : (start_pos + M);
     const int splits = (num_splits > 0) ? num_splits : flash_attn_default_num_splits(M, kv_len);
     if (splits <= 0) return hipErrorInvalidValue;
     const size_t need = flash_attn_global_workspace_bytes(M, n_q_heads, head_dim, splits);
@@ -1867,13 +1890,13 @@ hipError_t flash_attn_global_gated_quant_i8(
                     q_ready, kv_glob.k_packed, kv_glob.k_scale, kv_glob.k_offset,
                     kv_glob.v_packed, kv_glob.v_scale, kv_glob.v_offset,
                     gate, partial_O, partial_ml, gated_buf,
-                    start_pos, n_q_heads, n_kv_heads, splits, kq_scale);
+                    start_pos, n_q_heads, n_kv_heads, splits, kq_scale, d_start_pos);
             } else {
                 flash_attn_global_m1_f16_d128_kernel<FMT, false><<<grid, 64, 0, stream>>>(
                     q_ready, kv_glob.k_packed, kv_glob.k_scale, kv_glob.k_offset,
                     kv_glob.v_packed, kv_glob.v_scale, kv_glob.v_offset,
                     gate, nullptr, nullptr, gated_buf,
-                    start_pos, n_q_heads, n_kv_heads, 1, kq_scale);
+                    start_pos, n_q_heads, n_kv_heads, 1, kq_scale, d_start_pos);
             }
         } else {
             dim3 grid(splits, (M + 7) / 8, n_kv_heads);
@@ -1882,13 +1905,13 @@ hipError_t flash_attn_global_gated_quant_i8(
                     q_ready, kv_glob.k_packed, kv_glob.k_scale, kv_glob.k_offset,
                     kv_glob.v_packed, kv_glob.v_scale, kv_glob.v_offset,
                     gate, partial_O, partial_ml, gated_buf, g_stride,
-                    M, start_pos, n_q_heads, n_kv_heads, splits, kq_scale);
+                    M, start_pos, n_q_heads, n_kv_heads, splits, kq_scale, d_start_pos);
             } else {
                 flash_attn_global_mw_f16_d128_kernel<FMT, false><<<grid, 256, 0, stream>>>(
                     q_ready, kv_glob.k_packed, kv_glob.k_scale, kv_glob.k_offset,
                     kv_glob.v_packed, kv_glob.v_scale, kv_glob.v_offset,
                     gate, nullptr, nullptr, gated_buf, g_stride,
-                    M, start_pos, n_q_heads, n_kv_heads, 1, kq_scale);
+                    M, start_pos, n_q_heads, n_kv_heads, 1, kq_scale, d_start_pos);
             }
         }
     };

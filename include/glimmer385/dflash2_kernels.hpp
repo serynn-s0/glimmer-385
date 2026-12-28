@@ -95,7 +95,9 @@ hipError_t dflash2_inject_kv_bf16(
     int head_dim = kDFlash2HeadDim,
     float rope_theta = kGlimmerRopeTheta,
     float rms_eps = kGlimmerRmsEps,
-    hipStream_t stream = nullptr);
+    hipStream_t stream = nullptr,
+    int k_stride = 0,
+    int v_stride = 0);
 
 // Workspace bytes for dflash2_block_attn_bf16 (Q_ready, K_blk_ready, plus Split-KV partials).
 inline constexpr int dflash2_attn_default_num_splits(int ctx_len) {
@@ -149,7 +151,13 @@ hipError_t dflash2_block_attn_bf16(
     float kq_scale = kGlimmerKqScale,
     float rms_eps = kGlimmerRmsEps,
     bool write_block_kv = false,
-    hipStream_t stream = nullptr);
+    hipStream_t stream = nullptr,
+    int q_stride = 0,
+    int k_stride = 0,
+    int v_stride = 0,
+    int num_splits = 0,
+    const int32_t* d_block_start_pos = nullptr,
+    const int32_t* d_ctx_len = nullptr);
 
 // -----------------------------------------------------------------------------
 // D4: DFlash-2 Candidate Selector Lattice + Greedy Walk
@@ -211,7 +219,8 @@ hipError_t dflash2_selector_lattice(
     int top_k = kDFlash2SelectorTopK,
     bool softcap_post = false,
     float softcap = 0.0f,
-    hipStream_t stream = nullptr);
+    hipStream_t stream = nullptr,
+    const int32_t* d_anchor_token = nullptr);
 
 // Exact CPU greedy lattice walk (matching common/speculative.cpp:1793-1841).
 // Returns block_size - 1 drafted token IDs.
