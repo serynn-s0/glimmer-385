@@ -30,8 +30,10 @@ class NpuHsaContext;
 
 // Coherent virtual-memory buffer.
 // - alloc_buffer(): backed by AIE data pool (REC_GRANULE != 0) for CPU + AIE access.
-// - alloc_shared_buffer(): backed by CPU fine-grained pool mapped RW to {CPU, GPU, AIE};
-//   use this path for zero-copy GPU (gfx1151) <-> NPU (aie2p) sharing on ROCm 10.2.
+// - alloc_shared_buffer(): prefers CPU coarse-grained pool (full gfx1151 L2 caching for
+//   read-only .g385 weights; falls back to gpu_coarse then cpu_fine) mapped RW to {CPU, GPU, AIE}.
+// - alloc_shared_coherent_buffer(): explicitly backed by CPU fine-grained pool mapped RW to
+//   {CPU, GPU, AIE} for hardware-coherent mutable NPU <-> GPU scratch/outputs.
 class NpuBuffer {
 public:
     NpuBuffer() = default;
@@ -57,7 +59,8 @@ public:
 
     // Grant RW access to an additional HSA agent. Note: on ROCm 10.2, granting GPU access
     // to an AIE data-pool handle (alloc_buffer()) still faults on gfx1151; use
-    // alloc_shared_buffer() (CPU fine-grained pool) for zero-copy GPU + NPU sharing.
+    // alloc_shared_buffer() (read-only weights, cpu_coarse preferred) or
+    // alloc_shared_coherent_buffer() (mutable NPU<->GPU buffers, cpu_fine) for zero-copy sharing.
     void grant_agent_access(hsa_agent_t agent);
 
 private:
@@ -167,10 +170,14 @@ public:
 
     // Memory allocation.
     NpuBuffer alloc_buffer(std::size_t nbytes);
-    // Zero-copy CPU + GPU (gfx1151) + NPU (aie2p) buffer backed by CPU fine-grained system pool.
-    // On ROCm 10.2, AIE data-pool vmem handles fault on gfx1151; CPU-pool vmem with
-    // set_access({cpu, gpu, aie}, RW) maps coherently into all three engines at the same VA.
+    // Zero-copy CPU + GPU (gfx1151) + NPU (aie2p) buffer mapped RW to all three engines.
+    // Prefers CPU coarse-grained pool (falls back to gpu_coarse -> cpu_fine) to keep gfx1151 L2
+    // caching enabled — ideal for read-only .g385 weight tensors.
     NpuBuffer alloc_shared_buffer(std::size_t nbytes);
+    // Explicitly CPU fine-grained (HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_FINE_GRAINED) zero-copy buffer
+    // mapped RW to {CPU, GPU, AIE} for hardware-coherent mutable activation/output scratch
+    // (e.g., y_bf16, x_q, x_scale, x_sum) shared across NPU and GPU.
+    NpuBuffer alloc_shared_coherent_buffer(std::size_t nbytes);
     NpuDevBuffer alloc_dev(std::size_t nbytes);
 
     // Load aiecc --get-pdi / --get-npu-insts artifacts into device heap.
@@ -241,6 +248,9 @@ private:
     void ensure_usable() const;
     void handle_dispatch_failure(bool has_unrung, std::vector<NpuBuffer>& overflow) noexcept;
 
+    NpuBuffer alloc_shared_from_pool(hsa_amd_memory_pool_t pool, std::size_t granule,
+                                     std::size_t nbytes, const char* tag);
+
     hsa_agent_t aie_agent_{};
     hsa_agent_t cpu_agent_{};
     hsa_agent_t gpu_agent_{};
@@ -248,6 +258,8 @@ private:
     hsa_amd_memory_pool_t dev_pool_{};
     hsa_amd_memory_pool_t cpu_shared_pool_{};
     std::size_t cpu_shared_granule_ = 0;
+    hsa_amd_memory_pool_t cpu_fine_pool_{};
+    std::size_t cpu_fine_granule_ = 0;
     DeviceInfo info_{};
 
     uint32_t min_queue_size_ = 0;

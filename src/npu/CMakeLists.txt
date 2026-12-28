@@ -1,2 +1,5 @@
-add_library(glimmer385_npu STATIC npu_hsa.cpp)
+add_library(glimmer385_npu STATIC npu_hsa.cpp npu_gemm.cpp)
 target_link_libraries(glimmer385_npu PUBLIC glimmer385_common)
+
+add_library(glimmer385_hybrid STATIC hybrid_prefill.hip)
+target_link_libraries(glimmer385_hybrid PUBLIC glimmer385_npu glimmer385_gpu)

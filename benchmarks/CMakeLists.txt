@@ -6,3 +6,9 @@ target_link_libraries(bench_npu_hsa PRIVATE glimmer385_npu)
 
 add_executable(bench_hybrid_gpu_npu bench_hybrid_gpu_npu.hip)
 target_link_libraries(bench_hybrid_gpu_npu PRIVATE glimmer385_npu)
+
+add_executable(bench_npu_fq4 bench_npu_fq4.cpp)
+target_link_libraries(bench_npu_fq4 PRIVATE glimmer385_npu)
+
+add_executable(bench_hybrid_prefill bench_hybrid_prefill.hip)
+target_link_libraries(bench_hybrid_prefill PRIVATE glimmer385_hybrid)

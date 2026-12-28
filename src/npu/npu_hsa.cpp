@@ -384,42 +384,133 @@ NpuHsaContext::NpuHsaContext() {
         dev_pool_ = dev_search.found;
         info_.dev_pool_size = dev_search.size;
 
-        // Discover CPU fine-grained global pool for zero-copy CPU+GPU+NPU vmem sharing.
-        struct CpuPoolSearch {
-            hsa_amd_memory_pool_t found{};
+        // Discover best zero-copy CPU+GPU+NPU shared pool (prefer COARSE_GRAINED so gfx1151
+        // keeps L2 caching enabled; FINE_GRAINED causes ~-32% GPU K5 regression).
+        // Candidate priority: CPU COARSE_GRAINED -> GPU COARSE_GRAINED -> CPU FINE_GRAINED.
+        struct SharedPoolCand {
+            hsa_amd_memory_pool_t pool{};
             std::size_t granule = 0;
-        } cpu_search{};
-        auto find_cpu_pool_cb = [](hsa_amd_memory_pool_t pool, void* data) -> hsa_status_t {
-            auto* st = static_cast<CpuPoolSearch*>(data);
-            hsa_amd_segment_t seg{};
-            uint32_t flags = 0;
-            if (hsa_amd_memory_pool_get_info(pool, HSA_AMD_MEMORY_POOL_INFO_SEGMENT, &seg) !=
-                    HSA_STATUS_SUCCESS ||
-                seg != HSA_AMD_SEGMENT_GLOBAL) {
-                return HSA_STATUS_SUCCESS;
-            }
-            if (hsa_amd_memory_pool_get_info(pool, HSA_AMD_MEMORY_POOL_INFO_GLOBAL_FLAGS, &flags) !=
-                    HSA_STATUS_SUCCESS ||
-                (flags & HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_FINE_GRAINED) == 0) {
-                return HSA_STATUS_SUCCESS;
-            }
-            bool alloc_allowed = false;
-            if (hsa_amd_memory_pool_get_info(
-                    pool, HSA_AMD_MEMORY_POOL_INFO_RUNTIME_ALLOC_ALLOWED, &alloc_allowed) !=
-                    HSA_STATUS_SUCCESS ||
-                !alloc_allowed) {
-                return HSA_STATUS_SUCCESS;
-            }
-            std::size_t gran = 0;
-            hsa_amd_memory_pool_get_info(pool, HSA_AMD_MEMORY_POOL_INFO_RUNTIME_ALLOC_GRANULE, &gran);
-            st->found = pool;
-            st->granule = gran;
-            return HSA_STATUS_INFO_BREAK;
+            const char* label = "";
         };
-        s = hsa_amd_agent_iterate_memory_pools(cpu_agent_, find_cpu_pool_cb, &cpu_search);
-        if (s == HSA_STATUS_SUCCESS || s == HSA_STATUS_INFO_BREAK) {
-            cpu_shared_pool_ = cpu_search.found;
-            cpu_shared_granule_ = cpu_search.granule;
+        auto find_global_pool_by_flag = [](hsa_agent_t agent, uint32_t want_flag,
+                                           uint32_t forbid_flag,
+                                           SharedPoolCand& out) {
+            struct Search {
+                uint32_t want;
+                uint32_t forbid;
+                hsa_amd_memory_pool_t found{};
+                std::size_t granule = 0;
+            } st{want_flag, forbid_flag, {}, 0};
+            auto cb = [](hsa_amd_memory_pool_t pool, void* data) -> hsa_status_t {
+                auto* p = static_cast<Search*>(data);
+                hsa_amd_segment_t seg{};
+                uint32_t flags = 0;
+                if (hsa_amd_memory_pool_get_info(pool, HSA_AMD_MEMORY_POOL_INFO_SEGMENT, &seg) !=
+                        HSA_STATUS_SUCCESS ||
+                    seg != HSA_AMD_SEGMENT_GLOBAL) {
+                    return HSA_STATUS_SUCCESS;
+                }
+                if (hsa_amd_memory_pool_get_info(pool, HSA_AMD_MEMORY_POOL_INFO_GLOBAL_FLAGS, &flags) !=
+                        HSA_STATUS_SUCCESS ||
+                    (flags & p->want) == 0 || (flags & p->forbid) != 0) {
+                    return HSA_STATUS_SUCCESS;
+                }
+                bool alloc_allowed = false;
+                if (hsa_amd_memory_pool_get_info(
+                        pool, HSA_AMD_MEMORY_POOL_INFO_RUNTIME_ALLOC_ALLOWED, &alloc_allowed) !=
+                        HSA_STATUS_SUCCESS ||
+                    !alloc_allowed) {
+                    return HSA_STATUS_SUCCESS;
+                }
+                std::size_t rec_granule = 0;
+                if (hsa_amd_memory_pool_get_info(
+                        pool, HSA_AMD_MEMORY_POOL_INFO_RUNTIME_ALLOC_REC_GRANULE, &rec_granule) !=
+                        HSA_STATUS_SUCCESS ||
+                    rec_granule == 0) {
+                    return HSA_STATUS_SUCCESS;
+                }
+                std::size_t gran = 0;
+                hsa_amd_memory_pool_get_info(pool, HSA_AMD_MEMORY_POOL_INFO_RUNTIME_ALLOC_GRANULE, &gran);
+                p->found = pool;
+                p->granule = gran;
+                return HSA_STATUS_INFO_BREAK;
+            };
+            const hsa_status_t rs = hsa_amd_agent_iterate_memory_pools(agent, cb, &st);
+            if (rs == HSA_STATUS_SUCCESS || rs == HSA_STATUS_INFO_BREAK) {
+                out.pool = st.found;
+                out.granule = st.granule;
+            }
+        };
+
+        SharedPoolCand cands[3]{};
+        cands[0].label = "cpu_coarse";
+        find_global_pool_by_flag(cpu_agent_, HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_COARSE_GRAINED,
+                                 HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_KERNARG_INIT, cands[0]);
+        cands[1].label = "gpu_coarse";
+        if (gpu_agent_.handle != 0) {
+            find_global_pool_by_flag(gpu_agent_, HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_COARSE_GRAINED,
+                                     HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_KERNARG_INIT, cands[1]);
+        }
+        cands[2].label = "cpu_fine";
+        find_global_pool_by_flag(cpu_agent_, HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_FINE_GRAINED,
+                                 HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_KERNARG_INIT, cands[2]);
+
+        // Probe candidates in priority order to verify vmem creation + {cpu, gpu, aie} RW mapping.
+        if (gpu_agent_.handle != 0) {
+            const hsa_amd_memory_access_desc_t probe_rw[3] = {
+                {HSA_ACCESS_PERMISSION_RW, cpu_agent_},
+                {HSA_ACCESS_PERMISSION_RW, gpu_agent_},
+                {HSA_ACCESS_PERMISSION_RW, aie_agent_},
+            };
+            const hsa_amd_memory_access_desc_t probe_none[3] = {
+                {HSA_ACCESS_PERMISSION_NONE, cpu_agent_},
+                {HSA_ACCESS_PERMISSION_NONE, gpu_agent_},
+                {HSA_ACCESS_PERMISSION_NONE, aie_agent_},
+            };
+            for (std::size_t ci = 0; ci < 3; ++ci) {
+                if (ci == 1 && cpu_shared_pool_.handle != 0) continue;
+                const auto& cand = cands[ci];
+                if (cand.pool.handle == 0) continue;
+                const std::size_t probe_sz = cand.granule ? cand.granule : 4096;
+                hsa_amd_vmem_alloc_handle_t h{};
+                void* va = nullptr;
+                if (hsa_amd_vmem_handle_create(cand.pool, probe_sz, MEMORY_TYPE_PINNED, 0, &h) !=
+                    HSA_STATUS_SUCCESS) {
+                    continue;
+                }
+                bool ok = false;
+                if (hsa_amd_vmem_address_reserve_align(&va, probe_sz, 0, 0,
+                                                       HSA_AMD_VMEM_ADDRESS_NO_REGISTER) ==
+                    HSA_STATUS_SUCCESS) {
+                    if (hsa_amd_vmem_map(va, probe_sz, 0, h, 0) == HSA_STATUS_SUCCESS) {
+                        if (hsa_amd_vmem_set_access(va, probe_sz, probe_rw, 3) ==
+                            HSA_STATUS_SUCCESS) {
+                            ok = true;
+                            hsa_amd_vmem_set_access(va, probe_sz, probe_none, 3);
+                        }
+                        hsa_amd_vmem_unmap(va, probe_sz);
+                    }
+                    hsa_amd_vmem_address_free(va, probe_sz);
+                }
+                hsa_amd_vmem_handle_release(h);
+                if (ok) {
+                    if (cpu_shared_pool_.handle == 0) {
+                        cpu_shared_pool_ = cand.pool;
+                        cpu_shared_granule_ = cand.granule;
+                        std::fprintf(stderr, "[npu_hsa] shared pool selected: %s (granule=%zu B)\n",
+                                     cand.label, cand.granule);
+                    }
+                    if (ci == 2 && cpu_fine_pool_.handle == 0) {
+                        cpu_fine_pool_ = cand.pool;
+                        cpu_fine_granule_ = cand.granule;
+                        std::fprintf(stderr, "[npu_hsa] shared coherent pool available: %s (granule=%zu B)\n",
+                                     cand.label, cand.granule);
+                    }
+                    if (cpu_shared_pool_.handle != 0 && cpu_fine_pool_.handle != 0) {
+                        break;
+                    }
+                }
+            }
         }
 
         check(hsa_agent_get_info(aie_agent_, HSA_AGENT_INFO_QUEUE_MIN_SIZE, &min_queue_size_),
@@ -527,29 +618,31 @@ NpuBuffer NpuHsaContext::alloc_buffer(std::size_t nbytes) {
         set_vmem_access(va, mapped, access_agents, HSA_ACCESS_PERMISSION_RW);
     } catch (...) {
         if (mapped_ok) {
-            hsa_amd_vmem_unmap(va, mapped);
+            release_vmem(handle, va, mapped, access_agents);
+        } else {
+            if (reserved) {
+                hsa_amd_vmem_address_free(va, mapped);
+            }
+            hsa_amd_vmem_handle_release(handle);
         }
-        if (reserved) {
-            hsa_amd_vmem_address_free(va, mapped);
-        }
-        hsa_amd_vmem_handle_release(handle);
         throw;
     }
     return NpuBuffer(this, handle, va, nbytes, mapped, std::move(access_agents));
 }
 
-NpuBuffer NpuHsaContext::alloc_shared_buffer(std::size_t nbytes) {
+NpuBuffer NpuHsaContext::alloc_shared_from_pool(hsa_amd_memory_pool_t pool, std::size_t granule,
+                                                 std::size_t nbytes, const char* tag) {
     if (nbytes == 0) {
-        throw std::invalid_argument("alloc_shared_buffer size must be > 0");
+        throw std::invalid_argument(std::string(tag) + " size must be > 0");
     }
-    if (cpu_shared_pool_.handle == 0 || gpu_agent_.handle == 0) {
-        throw std::runtime_error("CPU fine-grained pool or GPU HSA agent unavailable for shared buffer");
+    if (pool.handle == 0 || gpu_agent_.handle == 0) {
+        throw std::runtime_error(std::string(tag) + ": required global pool or GPU HSA agent unavailable");
     }
-    const std::size_t gran = cpu_shared_granule_ ? cpu_shared_granule_ : 4096;
+    const std::size_t gran = granule ? granule : 4096;
     const std::size_t mapped = align_up(nbytes, gran);
     hsa_amd_vmem_alloc_handle_t handle{};
-    check(hsa_amd_vmem_handle_create(cpu_shared_pool_, mapped, MEMORY_TYPE_PINNED, 0, &handle),
-          "hsa_amd_vmem_handle_create(cpu_shared)");
+    check(hsa_amd_vmem_handle_create(pool, mapped, MEMORY_TYPE_PINNED, 0, &handle),
+          "hsa_amd_vmem_handle_create(shared)");
 
     std::vector<hsa_agent_t> access_agents = {cpu_agent_, gpu_agent_, aie_agent_};
     void* va = nullptr;
@@ -558,22 +651,33 @@ NpuBuffer NpuHsaContext::alloc_shared_buffer(std::size_t nbytes) {
     try {
         check(hsa_amd_vmem_address_reserve_align(&va, mapped, 0, 0,
                                                  HSA_AMD_VMEM_ADDRESS_NO_REGISTER),
-              "hsa_amd_vmem_address_reserve_align(cpu_shared)");
+              "hsa_amd_vmem_address_reserve_align(shared)");
         reserved = true;
-        check(hsa_amd_vmem_map(va, mapped, 0, handle, 0), "hsa_amd_vmem_map(cpu_shared)");
+        check(hsa_amd_vmem_map(va, mapped, 0, handle, 0), "hsa_amd_vmem_map(shared)");
         mapped_ok = true;
         set_vmem_access(va, mapped, access_agents, HSA_ACCESS_PERMISSION_RW);
     } catch (...) {
         if (mapped_ok) {
-            hsa_amd_vmem_unmap(va, mapped);
+            release_vmem(handle, va, mapped, access_agents);
+        } else {
+            if (reserved) {
+                hsa_amd_vmem_address_free(va, mapped);
+            }
+            hsa_amd_vmem_handle_release(handle);
         }
-        if (reserved) {
-            hsa_amd_vmem_address_free(va, mapped);
-        }
-        hsa_amd_vmem_handle_release(handle);
         throw;
     }
     return NpuBuffer(this, handle, va, nbytes, mapped, std::move(access_agents));
+}
+
+NpuBuffer NpuHsaContext::alloc_shared_buffer(std::size_t nbytes) {
+    return alloc_shared_from_pool(cpu_shared_pool_, cpu_shared_granule_, nbytes,
+                                  "alloc_shared_buffer");
+}
+
+NpuBuffer NpuHsaContext::alloc_shared_coherent_buffer(std::size_t nbytes) {
+    return alloc_shared_from_pool(cpu_fine_pool_, cpu_fine_granule_, nbytes,
+                                  "alloc_shared_coherent_buffer");
 }
 
 NpuDevBuffer NpuHsaContext::alloc_dev(std::size_t nbytes) {
