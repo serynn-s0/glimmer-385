@@ -1,0 +1,15 @@
+build/
+.venv/
+third_party/
+*.g385
+*.gguf
+*.safetensors
+*.xclbin
+*.elf
+*.pdi
+*.o
+*.a
+__pycache__/
+*.pyc
+.pytest_cache/
+.cache/
