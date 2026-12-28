@@ -1,3 +1,7 @@
 add_executable(test_w4a8_kernels test_w4a8_kernels.hip)
 target_link_libraries(test_w4a8_kernels PRIVATE glimmer385_gpu)
 add_test(NAME test_w4a8_kernels COMMAND test_w4a8_kernels)
+
+add_executable(test_attn_dflash2 test_attn_dflash2.hip)
+target_link_libraries(test_attn_dflash2 PRIVATE glimmer385_gpu)
+add_test(NAME test_attn_dflash2 COMMAND test_attn_dflash2)

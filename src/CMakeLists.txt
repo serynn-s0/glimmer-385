@@ -1,5 +1,7 @@
 add_library(glimmer385_gpu STATIC
     gpu/w4a8_kernels.hip
+    gpu/attn_kernels.hip
+    gpu/dflash2_kernels.hip
 )
 target_link_libraries(glimmer385_gpu PUBLIC glimmer385_common)
 
