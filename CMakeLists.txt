@@ -16,6 +16,7 @@ endif()
 list(APPEND CMAKE_PREFIX_PATH "${ROCM_PATH}")
 
 find_package(hip REQUIRED)
+find_package(Threads REQUIRED)
 find_library(HSA_RUNTIME_LIB hsa-runtime64 PATHS "${ROCM_PATH}/lib" REQUIRED)
 
 add_library(glimmer385_common INTERFACE)
@@ -28,13 +29,13 @@ target_compile_options(glimmer385_common INTERFACE
     $<$<COMPILE_LANGUAGE:CXX>:-O3 -march=znver5 -Wall -Wextra>
     $<$<COMPILE_LANGUAGE:HIP>:-O3 -Wall -Wextra>
 )
-target_link_libraries(glimmer385_common INTERFACE hip::host "${HSA_RUNTIME_LIB}")
+target_link_libraries(glimmer385_common INTERFACE hip::host "${HSA_RUNTIME_LIB}" Threads::Threads)
 
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/CMakeLists.txt")
-    add_subdirectory(benchmarks)
-endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/CMakeLists.txt")
     add_subdirectory(src)
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/CMakeLists.txt")
+    add_subdirectory(benchmarks)
 endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/CMakeLists.txt")
     enable_testing()

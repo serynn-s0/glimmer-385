@@ -1,2 +1,8 @@
 add_executable(bench_gpu_roofline bench_gpu_roofline.hip)
 target_link_libraries(bench_gpu_roofline PRIVATE glimmer385_common)
+
+add_executable(bench_npu_hsa bench_npu_hsa.cpp)
+target_link_libraries(bench_npu_hsa PRIVATE glimmer385_npu)
+
+add_executable(bench_hybrid_gpu_npu bench_hybrid_gpu_npu.hip)
+target_link_libraries(bench_hybrid_gpu_npu PRIVATE glimmer385_npu)

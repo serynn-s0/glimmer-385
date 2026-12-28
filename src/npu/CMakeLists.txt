@@ -1,0 +1,2 @@
+add_library(glimmer385_npu STATIC npu_hsa.cpp)
+target_link_libraries(glimmer385_npu PUBLIC glimmer385_common)
