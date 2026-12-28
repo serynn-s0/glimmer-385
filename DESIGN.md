@@ -46,16 +46,16 @@ Verified directly from `config.json`, `packed_quant_config.json`, and `qat_quant
   - Weightless FP32 QK RMSNorm (`rms_norm_eps = 1e-5`) before RoPE; `Q` is scaled by `qk_scale_factor = 3.87` (`K` stays unit-RMSNormed before RoPE/KV cache!); SDPA uses `1 / sqrt(128)`.
   - Attention output gate: `attn_out = attn_out * sigmoid(self_attn.gate_proj(x_norm))` (`gate_proj` shape `[4096, 6656]`) before `o_proj`.
 - **Sandwich RMSNorms:**
-  - Pre-norms (`input_layernorm`, `pre_feedforward_layernorm`): `rms_norm_eps = 1e-5`
-  - Post-norms (`post_attention_layernorm`, `post_feedforward_layernorm`): `post_norm_eps = 1e-8`
-  - All norm weights applied as `bf16(w + 1)`
+  - Pre-norms (`input_layernorm`, `pre_feedforward_layernorm`): `rms_norm_eps = 1e-5`, applied as `bf16(w + 1)` (`plus_one = true`)
+  - Post-norms (`post_attention_layernorm`, `post_feedforward_layernorm`): `post_norm_eps = 1e-8`, applied as `bf16(w + 1)` (`plus_one = true`)
+  - Final norm (`model.language_model.norm`): `rms_norm_eps = 1e-5`, applied directly as `w` (`plus_one = false`, **no `+1` shift!**)
 - **Activations (QAT exact):** Dynamic per-token symmetric `INT8` (`scale = fp16(max(amax / 127, 2^-24))`, `q = clamp(rtne(x / scale), -127, 127)`) before `q/k/v/gate_proj`, `o_proj`, `mlp.gate/up_proj`, `mlp.down_proj`, and `lm_head`.
 - **Logits:** `logits = 20.0 * tanh((lm_head(x) * output_multiplier) / 20.0)` with `output_multiplier = 0.19611613513818404` and `final_logit_softcapping = 20.0`.
-- **Hidden state export for DFlash-2:** Captures the layer INPUT residual `t_layer_inp[il]` at `target_layer_ids = [1, 13, 25, 37, 49]`.
+- **Hidden state export for DFlash-2:** `config.json` lists HF layer **output** indices `target_layer_ids = [1, 13, 25, 37, 49]`, which correspond to target layer **input** residual indices `[2, 14, 26, 38, 50]` (`id + 1`).
 
 ### DFlash-2 Drafter (`meta-models/Muse-Glimmer-1.5-30B-INT4-assistant`)
 - **Dimensions:** `5` layers, `hidden_size = 6656`, `intermediate_size = 19968`, `32` Q heads, `8` KV heads (`head_dim = 128`), `block_size = 16` (`n_draft = 15`), `mask_token_id = 201818`
-- **Target conditioning:** Extracts target layer inputs at `[1, 13, 25, 37, 49]`, concatenates & projects via `fc` (`fractional_q4 gs=256`) + `hidden_norm`, injects into KV of all 5 non-causal sliding-window (`2048`) layers (BF16 KV).
+- **Target conditioning:** Extracts target hidden states at HF layer outputs `[1, 13, 25, 37, 49]` (= input residuals `[2, 14, 26, 38, 50]`), concatenates & projects via `fc` (`fractional_q4 gs=256`) + `hidden_norm`, injects into KV of all 5 non-causal sliding-window (`2048`) layers (BF16 KV). All DFlash-2 norms use `plus_one = false` (no `+1` shift).
 - **DFlash-2 extras (45 BF16 tensors):**
   - `attention_conv` & `mlp_conv`: 2-sided dynamic causal conv (`conv_kernel_size = 2`, `conv_group_size = 16`, `base_kernel + dynamic_proj`), applied around attention/MLP inside each block.
   - `q_norm` & `k_norm` (per-head RMSNorm weights).
