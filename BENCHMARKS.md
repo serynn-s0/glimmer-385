@@ -58,6 +58,36 @@ All benchmarks must:
 | **M3** | K3 `M=1` `fractional_q4 gs=256` (`4.125 bpw`) `sudot4` GEMV (cold-L3) | `mlp_up` **`0.284 ms` (`241.30 GB/s`)**; `down_proj` **`0.299 ms` (`229.44 GB/s`)**; `qkv_gate` **`0.131 ms` (`228.57 GB/s`)**; `o_proj` padded `2176 B` **`0.063 ms` (`224.08 GB/s`)**; `lm_head` **`2.788 ms` (`248.84 GB/s`)** | **94.3%–104.7% Read BW** | **`9.03×` faster than `rocBLAS i8_r`**; `o_proj` **`1.63×`** vs unpadded `2048 B` | **PASS** (Neon XHigh) |
 | **M3** | K4 `M=16` DFlash-2 Verify `fractional_q4 gs=256` WMMA + Split-K (cold-L3) | `mlp_up` **`0.312 ms` (`222.10 GB/s`)**; `down_proj` SK=2 **`0.339 ms` (`203.70 GB/s`)**; `qkv_gate` **`0.143 ms` (`211.47 GB/s`)**; `o_proj` padded `2176 B` (`bn=32, sk=1`) **`0.073 ms` (`196.69 GB/s`)**; `lm_head` **`2.967 ms` (`235.93 GB/s`)** | **82.8%–99.3% Read BW** | **`3.57×` faster than `rocBLAS i8_r`**; `o_proj` **`3.32×`** vs unpadded `bn=64` (saves `~8.8 ms` / 52 layers) | **PASS** (Neon XHigh) |
 | **M3** | K5 Prefill `fractional_q4 gs=256` WMMA (zero-pad XOR swizzle `As` + `tn` streaming) | `M=512` `mlp_up` **`4.736 ms` (`28.74` bat / `29.23` min TOPS)**; `q/gate` **`0.942 ms` (`29.65` / `30.08` TOPS)**; `M=64` `mlp_up` **`0.790 ms` (`21.53 TOPS`)** | **81.0%–83.6% WMMA peak** | **`1.48×` vs M1A**, **`90.2%` of `rocBLAS i8_r`** while unpacking 4-bit + fractional offsets live (`1.78×` at `M=64`) | **PASS** (Neon XHigh) |
-| **M4** | `aie2p` NPU FQ4 v4 (`NT=64`, `II=4` 2×2 microkernel, 2-stage 6-term fold, single-PDI `down_proj`) | `mlp_up_m256` **`8.63 TOPS`** (`7.89 ms`); `qkv_gate_m256` **`8.92 TOPS`**; `o_proj_m256` **`8.46 TOPS`**; single-PDI `down_proj_m256` **`32.6×` faster** (`503.7 → 15.46 ms` under 35W cap; `0` DM/stack overlaps, `cos >= 0.999998`, `max_ulp <= 1`) | **100% MAC `II=4`** in `kb` loop | **`5.9×` vs M4 v1** (`1.51 TOPS`); zero PDI switching on all 4 LLM shapes | **PASS** (Neon XHigh) |
+| **M4** | `aie2p` NPU FQ4 v4 (`NT=64`, `II=4` 2×2 microkernel, 2-stage 6-term fold, single-PDI `down_proj`) | `mlp_up_m256` **`8.63 TOPS`** (`7.89 ms`); `qkv_gate_m256` **`8.92 TOPS`**; `o_proj_m256` **`8.46 TOPS`**; single-PDI `down_proj_m256` **`10.19 ms` (`6.68 TOPS`, `49.4×` vs 3-PDI `503.7 ms`)**; `0` DM/stack overlaps, `cos >= 0.999998`, `max_ulp <= 1` | **100% MAC `II=4`** in `kb` loop | **`5.9×` vs M4 v1** (`1.51 TOPS`); zero PDI switching on all 4 LLM shapes | **PASS** (Neon XHigh) |
 | **M4** | `aie2p` NPU Vision `ViT-G/14` v3.2 (`bfp16ebs8` direct integer mantissas, `sum(x_bfp)`, flipped `nb/mb/gb`) | Real `.g385` `4/4` PASS: `qproj` **`1.62T`** (`cos=0.999965`), `vproj` **`2.23T`** (`0.999975`), `fc1` **`1.75T`** (`0.999956`), `fc2` **`2.08T`** (`0.999980`); `vis_prep_x` **`0 B` stack** | 0 DM/stack overlaps | **`3.2×–4.7×` vs M4 v1** (`0.47–0.69 TFLOPS`), `0` `jl fp16_to_f32_scalar` | **PASS** (Neon XHigh) |
 | **M4** | Zero-Copy `cpu_coarse`/`cpu_fine` Pools + `HybridPrefillExecutor` (`bench_hybrid_prefill`, cold-MALL ≥256 MiB) | Warm-L2 `GPU→NPU→GPU` coherency **`4/4` PASS**; `cpu_coarse` recovers **`4.16×`** K5 vs `cpu_fine`; Hybrid beats GPU-only on **4/4 shapes** (`M=1024`, `max_ulp=0`): `mlp_up` **`1.30×`**, `qkv_gate` **`1.29×`**, `o_proj` **`1.23×–1.32×`**, `down_proj` **`1.42×`** | Same-watt **`+20%–42%`** TOPS/W under 35–44 W APU cap | Zero weight duplication in unified RAM; beats GPU-only across all `M ∈ {512, 768, 1024}` | **PASS** (Neon XHigh) |
+| **M5** | Full 52-Layer LLM + W4A16 DFlash-2 (`hipGraph`, SWA-4096, lossless stochastic, Hybrid GPU+NPU prefill, `glimmer-server`) | `0/250` GPU library kernel spills; W4A16 `qkv_proj` **`198.8 GB/s`**, `fc` **`150.4 GB/s`** (beating M3 K4 W4A8 at matched clocks); `512/512` bit-exact deterministic & `hipGraph == no-graph`; `32/32` Hybrid == GPU-only greedy parity (`0` PDI switches); `glimmer-server` SSE + slowloris `SIGTERM` exit `rc=0` in `615 ms` | **`94.4%` Read BW** unassisted (`15.57 tok/s` @ ~60 W); up to **`123.58 tok/s`** speculative | **`1.13×`** unassisted, **`1.68×–2.12×`** coding, **`1.28×–1.44×`** prose, **`1.09×–1.18×`** prefill vs `llama.cpp` ROCm | **PASS** (Neon XHigh) |
+
+---
+
+## 4. End-to-End 30B Head-to-Head Comparison (`glimmer-385` vs. `llama.cpp` ROCm `gfx1151`)
+
+### 4A. Back-to-Back Matched-Power Run (`~40–43 W` APU PPT Envelope, `1.20–1.55 GHz`, `55–67 °C`)
+
+Measured sequentially on the same machine within 2 minutes so both engines operated under the identical `40–43 W` sustained power envelope:
+
+| Workload (Muse Glimmer 1.5 30B) | `llama.cpp` ROCm (`UD-Q4_K_XL` + `dflash Q4_K_M`, `-ngl 99 -fa 1`) | **`glimmer-385`** (`.g385` Exact QAT + W4A16 DFlash-2 + `aie2p` Hybrid) | Speedup vs. `llama.cpp` | Verification Notes |
+| :--- | :---: | :---: | :---: | :--- |
+| **Unassisted Decode (`tg128`)** | `12.79 ± 0.06 tok/s` | **`14.45 tok/s`** | **`1.13×`** (+13.0%) | Clean 52-layer `M=1` `sudot4` decode |
+| **DFlash-2 Coding (`n=512`, `temp=0`)** | `23.4 tok/s` | **`39.29 tok/s`** (`4.78 tok/cycle`, `25.2%` acc) | **`1.68×`** | **`512/512` bit-exact deterministic** (2/2 runs) |
+| **DFlash-2 Prose (`n=256`, `temp=0`)** | `17.2 tok/s` | **`21.94 tok/s`** (`2.77 tok/cycle`, `11.8%` acc) | **`1.28×`** | Clean `<\|eot\|>` stop at 228 tok |
+| **DFlash-2 Stochastic (`temp=1.0, top_p=0.95, top_k=64`)** | — | **`23.53 tok/s`** (`3.17 tok/cycle`, `14.7%` acc) | — | Lossless rejection sampling (Meta recommended config) |
+| **DFlash-2 Repetitive Continuation (`n=32`)** | — | **`123.58 tok/s`** (`15.50 tok/cycle`, `96.7%` acc) | **`9.66×` vs `tg128`** | Near-ceiling 16-token block acceptance |
+| **Prefill `pp512` (`chunk=512`)** | `243.60 ± 12.02 tok/s` | GPU: `239.1` / Hybrid: `237.1 tok/s` | `0.98×` | **`32/32` Hybrid == GPU-only exact parity**, `0` PDI switches |
+| **Prefill `pp1024` (`chunk=1024`)** | `252.35 ± 1.62 tok/s` | GPU: `263.2` → **Hybrid `--npu-prefill`: `275.1 tok/s`** | **`1.09×`** (`+4.5%` over GPU-only) | **`32/32` Hybrid == GPU-only exact parity**, `104` NPU calls, `0` PDI switches |
+| **Long-Context SWA-4096 Wraparound (`2258 tok > 2048`)** | — | **Hybrid `--npu-prefill`: `286.5 tok/s`** + **`40.14 tok/s`** decode | **`1.14×` vs `pp1024`** | `208` NPU calls, `0` PDI switches; coherent retrieval past 2048 window |
+
+### 4B. Peak Boost Envelope (`~58–65 W` APU PPT, `2.0–2.8 GHz`)
+
+| Workload (Muse Glimmer 1.5 30B) | `llama.cpp` ROCm (`UD-Q4_K_XL` + `dflash Q4_K_M`) | **`glimmer-385`** | Speedup vs. `llama.cpp` |
+| :--- | :---: | :---: | :---: |
+| **Unassisted Decode (`tg128`)** | `14.62 ± 0.04 tok/s` | **`15.57 tok/s`** (**`94.4%` of 237.63 GB/s Read Roofline**) | **`1.06×`** |
+| **DFlash-2 Coding (`n=512`, `temp=0`)** | `28.0 tok/s` | **`59.46 tok/s`** (up to **`71.08 tok/s`** on 82-tok Python chat) | **`2.12×`** (`2.54×` peak) |
+| **DFlash-2 Prose (`n=256`, `temp=0`)** | `21.1 tok/s` | **`30.46 tok/s`** (`3.07 tok/cycle`) | **`1.44×`** |
+| **Prefill `pp512` / `pp1024` (GPU-only)** | `326.67` / `322.96 tok/s` | **`351.3` / `380.4 tok/s`** *(even before `cpu_coarse` + Hybrid NPU!)* | **`1.08×` / `1.18×`** |
+| **Weight Fidelity vs. Meta QAT Checkpoint** | `96.59%` LLM / `77.57%` DFlash-2 (GGUF lossy) | **`100.00%` (`0 / 27,854,780,928` mismatches)** + exact `bf16(w+1)` norms | Bit-exact QAT |
