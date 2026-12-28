@@ -26,7 +26,7 @@ target_include_directories(glimmer385_common INTERFACE
 )
 target_compile_options(glimmer385_common INTERFACE
     $<$<COMPILE_LANGUAGE:CXX>:-O3 -march=znver5 -Wall -Wextra>
-    $<$<COMPILE_LANGUAGE:HIP>:-O3 --offload-arch=gfx1151 -Wall -Wextra>
+    $<$<COMPILE_LANGUAGE:HIP>:-O3 -Wall -Wextra>
 )
 target_link_libraries(glimmer385_common INTERFACE hip::host "${HSA_RUNTIME_LIB}")
 

@@ -1,0 +1,2 @@
+add_executable(bench_gpu_roofline bench_gpu_roofline.hip)
+target_link_libraries(bench_gpu_roofline PRIVATE glimmer385_common)

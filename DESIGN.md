@@ -37,24 +37,29 @@ Verified directly from `config.json`, `packed_quant_config.json`, and `qat_quant
 
 ### Target LLM (`meta-models/Muse-Glimmer-1.5-30B-INT4`)
 - **Dimensions:** `hidden_size = 6656`, `intermediate_size = 19968` (`3 × 6656`), `vocab_size = 202048`, `num_hidden_layers = 52`, `head_dim = 128`
+- **Embedding Norm:** Weightless RMSNorm (`rms_norm_eps = 1e-5`, no weight) applied immediately after `embed_tokens` (`embd_norm`) before Layer 0!
 - **GQA:** `32` Q heads, `2` KV heads (`16:1` ratio)
 - **Attention pattern:** `[sliding_attention, sliding_attention, sliding_attention, full_attention]` × 13
   - **39 Sliding layers** (`l % 4 != 3`): `sliding_window = 2048`, **RoPE** ($\theta = 500000.0$, HF `rotate_half`), **BF16 KV cache** (**78 MB total fixed** regardless of context!)
   - **13 Global layers** (`l % 4 == 3`, indices `3,7,...,51`): **NoPE** (`layer_rope_theta = 0`), full context (up to 1M), **`fractional_q4` (gs=32) KV cache** (~3.7 KB/tok → 0.9 GB @ 256K) with runtime option for **`Q8_0` KV** (~7.1 KB/tok → 1.8 GB @ 256K)
 - **Attention details:**
-  - Weightless FP32 QK RMSNorm before RoPE, with `qk_scale_factor = 3.87`
-  - Attention output gate: `attn_out = attn_out * sigmoid(self_attn.gate_proj(x_norm))` before `o_proj`
+  - Weightless FP32 QK RMSNorm (`rms_norm_eps = 1e-5`) before RoPE; `Q` is scaled by `qk_scale_factor = 3.87` (`K` stays unit-RMSNormed before RoPE/KV cache!); SDPA uses `1 / sqrt(128)`.
+  - Attention output gate: `attn_out = attn_out * sigmoid(self_attn.gate_proj(x_norm))` (`gate_proj` shape `[4096, 6656]`) before `o_proj`.
 - **Sandwich RMSNorms:**
   - Pre-norms (`input_layernorm`, `pre_feedforward_layernorm`): `rms_norm_eps = 1e-5`
   - Post-norms (`post_attention_layernorm`, `post_feedforward_layernorm`): `post_norm_eps = 1e-8`
   - All norm weights applied as `bf16(w + 1)`
 - **Activations (QAT exact):** Dynamic per-token symmetric `INT8` (`scale = fp16(max(amax / 127, 2^-24))`, `q = clamp(rtne(x / scale), -127, 127)`) before `q/k/v/gate_proj`, `o_proj`, `mlp.gate/up_proj`, `mlp.down_proj`, and `lm_head`.
 - **Logits:** `logits = 20.0 * tanh((lm_head(x) * output_multiplier) / 20.0)` with `output_multiplier = 0.19611613513818404` and `final_logit_softcapping = 20.0`.
+- **Hidden state export for DFlash-2:** Captures the layer INPUT residual `t_layer_inp[il]` at `target_layer_ids = [1, 13, 25, 37, 49]`.
 
 ### DFlash-2 Drafter (`meta-models/Muse-Glimmer-1.5-30B-INT4-assistant`)
 - **Dimensions:** `5` layers, `hidden_size = 6656`, `intermediate_size = 19968`, `32` Q heads, `8` KV heads (`head_dim = 128`), `block_size = 16` (`n_draft = 15`), `mask_token_id = 201818`
-- **Target conditioning:** Extracts hidden states at target layers `[1, 13, 25, 37, 49]`, projects via `fc` (`fractional_q4 gs=256`) + `hidden_norm`, injects into KV of all 5 non-causal sliding-window (`2048`) layers.
-- **DFlash-2 extras (kept in BF16/FP16 — 45 small tensors):** `attention_conv` & `mlp_conv` (`conv_kernel_size = 2`, `conv_group_size = 16`), `q_norm` & `k_norm`, `candidate_selector` (`selector_rank = 256`, `selector_top_k = 16`).
+- **Target conditioning:** Extracts target layer inputs at `[1, 13, 25, 37, 49]`, concatenates & projects via `fc` (`fractional_q4 gs=256`) + `hidden_norm`, injects into KV of all 5 non-causal sliding-window (`2048`) layers (BF16 KV).
+- **DFlash-2 extras (45 BF16 tensors):**
+  - `attention_conv` & `mlp_conv`: 2-sided dynamic causal conv (`conv_kernel_size = 2`, `conv_group_size = 16`, `base_kernel + dynamic_proj`), applied around attention/MLP inside each block.
+  - `q_norm` & `k_norm` (per-head RMSNorm weights).
+  - `candidate_selector`: low-rank (`rank = 256`, `top_k = 16`) pairwise transition lattice (`predecessor_codebook`, `successor_codebook`, `hidden_projection`) scored over top-16 candidates per block slot for CPU Viterbi/greedy walk.
 - **Shared embeddings & `lm_head`:** Reuses target's `embed_tokens` and `lm_head` directly (`output_multiplier = 1.0`, NO logit softcapping).
 - **Hardware synergy:** `block_size = 16` (`M = 16`) fills **100% of a `gfx1151` `v_wmma_i32_16x16x16_iu8` M-tile with zero padding waste**!
 
