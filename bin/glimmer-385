@@ -426,12 +426,29 @@ def build_parser() -> argparse.ArgumentParser:
         prog="glimmer-385",
         description="Muse Glimmer 1.5 30B INT4 inference engine for AMD Strix Halo (gfx1151 + aie2p).",
         epilog=(
-            "Examples:\n"
-            "  glimmer-385 \"Explain RDNA 3.5 wave32 WMMA in 3 bullets.\"\n"
-            "  glimmer-385 run --ctx 16384 --reasoning xhigh --temp 0 \"Write Dijkstra in Python.\"\n"
-            "  glimmer-385 serve --ctx 16384 --port 8080\n"
-            "  glimmer-385 pi\n"
-            "  glimmer-385 download\n"
+            "settings (defaults):\n"
+            "  --ctx <n>                      KV cache context length (131072)\n"
+            "  --kv <fq4|q8>                  Global NoPE KV format (fq4; 39 SWA layers stay BF16)\n"
+            "  --reasoning <level>            none|low|medium|high|xhigh (xhigh; aliases: off,minimal,max)\n"
+            "  --thinking <level>             Initial pi thinking level for `pi` (xhigh)\n"
+            "  --max-tokens <n>               Max output tokens (4096 run / 8192 pi)\n"
+            "  --temp <f>                     Sampling temperature, 0 = greedy (1.0)\n"
+            "  --top-p <f>                    Nucleus top-p (0.95)\n"
+            "  --top-k <n>                    Top-k cutoff, 0 = disabled (64)\n"
+            "  --seed <n>                     PRNG seed (42)\n"
+            "  --prefill-chunk <n>            Prefill chunk size 1..2048 (1024 w/ NPU, 512 GPU-only)\n"
+            "  --no-npu / --npu               Disable/enable Hybrid GPU+NPU prefill (on)\n"
+            "  --npu-m-tile <128|256>         NPU M-tile kernel variant (auto)\n"
+            "  --npu-shapes <mlp|all>         NPU offloaded shapes (mlp)\n"
+            "  --npu-split <rows>             Override NPU rows per hybrid GEMM (0 = auto)\n"
+            "  --no-dflash                    Disable DFlash-2 speculative decoding (on)\n"
+            "  --no-graph                     Disable hipGraph decode capture (on)\n"
+            "  --mmap                         Use MMAP_READONLY instead of HSA SHARED_POOL (off)\n"
+            "  --model-dir / --model / --draft / --tokenizer  Override checkpoint paths (auto)\n"
+            "  --host / --port                Server bind address/port (127.0.0.1:8080 / auto for pi)\n"
+            "  --system <text>                System prompt for `run`\n"
+            "  --raw / --raw-tags / --no-bos / --profile / --print-ids  `run` output & debug flags\n"
+            "  --no-tools / --agent-dir / --server-log                  `pi` harness flags\n"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -484,8 +501,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_pi.add_argument("--server-log", default=None, help="Path for background glimmer-server log")
 
     # download
-    p_dl = sub.add_parser("download", help=f"Download .g385 checkpoints from Hugging Face ({DEFAULT_HF_REPO})")
-    p_dl.add_argument("--repo", default=DEFAULT_HF_REPO, help=f"HF model repo (default: {DEFAULT_HF_REPO})")
+    p_dl = sub.add_parser("download", help="Download pre-converted .g385 checkpoints")
+    p_dl.add_argument("--repo", default=DEFAULT_HF_REPO, help="Model repo ID")
     p_dl.add_argument("--dir", default=str(Path.home() / "models" / "muse-glimmer-1.5" / "g385"),
                       help="Destination directory")
     p_dl.add_argument("--with-vision", action="store_true", help="Also download the 1.54 GiB vision .g385")
