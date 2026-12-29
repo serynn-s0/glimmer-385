@@ -1453,7 +1453,7 @@ void print_usage(const char* prog) {
         "  --tokenizer <path>     tokenizer.json path (required)\n"
         "  --host <addr>          Bind address (default: 127.0.0.1)\n"
         "  --port <port>          TCP port (default: 8080)\n"
-        "  --max-ctx <n>          KV cache capacity (default: 16384)\n"
+        "  --max-ctx <n>          KV cache capacity (default: 131072)\n"
         "  --prefill-chunk <n>    Prefill chunk size 1..2048 (default: 1024 w/ NPU, 512 GPU-only)\n"
         "  --kv-format fq4|q8     Global NoPE KV format (default: fq4)\n"
         "  --reasoning-effort <e> Default reasoning effort when request omits it (default: xhigh)\n"
@@ -1488,7 +1488,7 @@ int main(int argc, char** argv) {
     default_sampling.temperature = 1.0f;
     default_sampling.top_p = 0.95f;
     default_sampling.top_k = 64;
-    int max_ctx = 16384;
+    int max_ctx = 131072;
     int prefill_chunk = 0;
     auto kv_fmt = glimmer385::gpu::GlobalKvFormat::FQ4_GS32;
     bool use_dflash = true;

@@ -100,7 +100,7 @@ void print_usage(const char* prog) {
         "  --reasoning-effort <e> none|low|medium|high|xhigh (aliases: off,minimal,max; default: xhigh)\n"
         "  --no-bos               Do not prepend <|begin_of_text|>\n"
         "  --max-tokens <n>       Maximum new tokens to generate (default: 4096)\n"
-        "  --max-ctx <n>          KV cache capacity (default: 16384)\n"
+        "  --max-ctx <n>          KV cache capacity (default: 131072)\n"
         "  --prefill-chunk <n>    Prefill chunk size 1..2048 (default: 1024 w/ NPU, 512 GPU-only)\n"
         "  --kv-format fq4|q8     Global NoPE KV format (default: fq4)\n"
         "  --no-dflash            Disable DFlash-2 speculative decoding\n"
@@ -137,7 +137,7 @@ int main(int argc, char** argv) {
     bool use_chat = false;
     bool add_bos = true;
     int max_tokens = 4096;
-    int max_ctx = 16384;
+    int max_ctx = 131072;
     int prefill_chunk = 0;  // 0 = auto (1024 w/ NPU prefill, 512 GPU-only)
     auto kv_fmt = glimmer385::gpu::GlobalKvFormat::FQ4_GS32;
     bool use_dflash = true;

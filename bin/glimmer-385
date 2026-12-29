@@ -439,7 +439,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # run
     p_run = sub.add_parser("run", help="Run a one-shot prompt via glimmer-cli (default if omitted)")
-    add_common_engine_args(p_run, default_ctx=16384)
+    add_common_engine_args(p_run, default_ctx=131072)
     g_gen = p_run.add_argument_group("generation options")
     g_gen.add_argument("--max-tokens", type=int, default=4096, help="Max new tokens to generate (default: 4096)")
     g_gen.add_argument("--temp", type=float, default=1.0, help="Sampling temperature, 0 = greedy (default: 1.0)")
@@ -460,7 +460,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # serve
     p_srv = sub.add_parser("serve", help="Start the local OpenAI-compatible HTTP/SSE server")
-    add_common_engine_args(p_srv, default_ctx=16384)
+    add_common_engine_args(p_srv, default_ctx=131072)
     p_srv.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
     p_srv.add_argument("--port", type=int, default=8080, help="TCP port (default: 8080)")
     p_srv.add_argument("--reasoning", "--reasoning-effort", dest="reasoning",
@@ -472,7 +472,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # pi
     p_pi = sub.add_parser("pi", help="Start glimmer-server and launch the model inside the pi harness")
-    add_common_engine_args(p_pi, default_ctx=16384)
+    add_common_engine_args(p_pi, default_ctx=131072)
     p_pi.add_argument("--max-tokens", type=int, default=8192, help="Max output tokens advertised to pi (default: 8192)")
     p_pi.add_argument("--thinking", "--reasoning", dest="thinking",
                       choices=("off", "minimal", "low", "medium", "high", "xhigh", "max"), default="xhigh",

@@ -59,7 +59,7 @@ Exposes `/v1/chat/completions`, `/v1/completions`, `/v1/models`, and `/health` w
 
 | Flag | Default | Description |
 | :--- | :---: | :--- |
-| `--ctx`, `--max-ctx <n>` | `16384` | KV cache context length |
+| `--ctx`, `--max-ctx <n>` | `131072` (128K) | KV cache context length |
 | `--kv`, `--kv-format <fq4\|q8>` | `fq4` | Global NoPE KV cache quantization (13 global layers; 39 SWA layers stay BF16) |
 | `--max-tokens <n>` | `4096` (`run`) / `8192` (`pi`) | Max output tokens |
 | `--temp <f>` / `--top-p <f>` / `--top-k <n>` | `1.0` / `0.95` / `64` | Sampling (`--temp 0` for deterministic greedy) |
