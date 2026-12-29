@@ -839,7 +839,7 @@ std::string extract_message_content(const JsonValue& content_val) {
 }
 
 struct ParsedGenParams {
-    int max_tokens = 256;
+    int max_tokens = 2048;
     glimmer385::SamplingParams sampling;
     bool stream = false;
     std::string reasoning_effort;
@@ -900,7 +900,11 @@ ParsedGenParams parse_gen_params(const JsonValue& root) {
         p.stream = v->b;
     }
     if (const auto* v = root.get("reasoning_effort"); v && v->is_string()) {
-        p.reasoning_effort = v->str;
+        std::string re = v->str;
+        if (re == "off") re = "none";
+        else if (re == "minimal") re = "low";
+        else if (re == "max") re = "xhigh";
+        p.reasoning_effort = std::move(re);
     }
     return p;
 }
@@ -910,6 +914,74 @@ std::vector<int32_t> default_stop_tokens(const glimmer385::Tokenizer& tok) {
     if (tok.eot_id() >= 0 && tok.eot_id() != tok.eos_id()) stops.push_back(tok.eot_id());
     return stops;
 }
+
+// Splits Muse Glimmer recipient-routed turns (` to=self<|message|>...<|eom|><|start|>assistant to=user<|message|>...`)
+// into OpenAI `reasoning_content` (self) vs `content` (user/commentary) for both streaming and non-streaming responses.
+class MuseReasoningSplitter {
+public:
+    explicit MuseReasoningSplitter(bool enabled) : state_(enabled ? State::HEADER : State::PASSTHROUGH) {}
+
+    template <typename EmitFn>
+    bool push(std::string_view piece, EmitFn&& emit) {
+        if (piece.empty()) return true;
+        if (state_ == State::PASSTHROUGH) {
+            return emit(false, piece);
+        }
+        if (piece == "<|eom|>" || piece == "<|start|>") {
+            header_.clear();
+            state_ = State::HEADER;
+            return true;
+        }
+        if (state_ == State::HEADER) {
+            if (piece == "<|message|>") {
+                const bool is_self = (header_.find("to=self") != std::string::npos);
+                header_.clear();
+                state_ = is_self ? State::REASONING : State::CONTENT;
+                return true;
+            }
+            header_.append(piece);
+            const std::size_t msg_pos = header_.find("<|message|>");
+            if (msg_pos != std::string::npos) {
+                const bool is_self = (header_.substr(0, msg_pos).find("to=self") != std::string::npos);
+                std::string rest = header_.substr(msg_pos + 11);
+                header_.clear();
+                state_ = is_self ? State::REASONING : State::CONTENT;
+                if (!rest.empty()) return emit(is_self, rest);
+                return true;
+            }
+            if (header_.size() > 64) {
+                std::string fallback = std::move(header_);
+                header_.clear();
+                state_ = State::CONTENT;
+                return emit(false, fallback);
+            }
+            return true;
+        }
+        // In REASONING or CONTENT: check for inline <|eom|> / <|start|> just in case
+        if (piece.find("<|eom|>") != std::string_view::npos ||
+            piece.find("<|start|>") != std::string_view::npos) {
+            header_.clear();
+            state_ = State::HEADER;
+            return true;
+        }
+        return emit(state_ == State::REASONING, piece);
+    }
+
+    template <typename EmitFn>
+    bool flush(EmitFn&& emit) {
+        if (state_ == State::HEADER && !header_.empty()) {
+            std::string rem = std::move(header_);
+            header_.clear();
+            return emit(false, rem);
+        }
+        return true;
+    }
+
+private:
+    enum class State { PASSTHROUGH, HEADER, REASONING, CONTENT };
+    State state_;
+    std::string header_;
+};
 
 void handle_chat_completions(int fd, ServerContext& srv, const HttpRequest& req) {
     JsonValue root;
@@ -939,11 +1011,11 @@ void handle_chat_completions(int fd, ServerContext& srv, const HttpRequest& req)
         }
         const auto* role_v = m.get("role");
         const auto* content_v = m.get("content");
-        if (!role_v || !role_v->is_string() || !content_v) {
-            send_json_error(fd, 400, "Bad Request", "Each message requires 'role' and 'content'");
+        if (!role_v || !role_v->is_string()) {
+            send_json_error(fd, 400, "Bad Request", "Each message requires 'role'");
             return;
         }
-        messages.push_back({role_v->str, extract_message_content(*content_v)});
+        messages.push_back({role_v->str, content_v ? extract_message_content(*content_v) : std::string{}});
     }
 
     ParsedGenParams gp;
@@ -969,8 +1041,12 @@ void handle_chat_completions(int fd, ServerContext& srv, const HttpRequest& req)
     const std::string resp_id = "chatcmpl-" + std::to_string(id_num);
     const int64_t created = static_cast<int64_t>(std::time(nullptr));
 
+    const bool split_reasoning = !gp.reasoning_effort.empty() && gp.reasoning_effort != "none";
+
     if (!gp.stream) {
         std::string text;
+        std::string reasoning_text;
+        MuseReasoningSplitter splitter(split_reasoning);
         glimmer385::GenerationStats stats;
         std::vector<int32_t> out_ids;
         try {
@@ -981,7 +1057,11 @@ void handle_chat_completions(int fd, ServerContext& srv, const HttpRequest& req)
                 [&](int32_t id) {
                     if (g_shutdown.load(std::memory_order_relaxed)) return false;
                     if (!srv.tok.is_eos(id)) {
-                        text += srv.tok.decode_token(id, false);
+                        splitter.push(srv.tok.decode_token(id, false),
+                                      [&](bool is_r, std::string_view s) {
+                                          (is_r ? reasoning_text : text).append(s);
+                                          return true;
+                                      });
                     }
                     return true;
                 });
@@ -990,6 +1070,10 @@ void handle_chat_completions(int fd, ServerContext& srv, const HttpRequest& req)
             return;
         }
         if (g_shutdown.load(std::memory_order_relaxed)) return;
+        splitter.flush([&](bool is_r, std::string_view s) {
+            (is_r ? reasoning_text : text).append(s);
+            return true;
+        });
 
         const bool hit_stop = !out_ids.empty() && srv.tok.is_eos(out_ids.back());
         const char* finish_reason = hit_stop ? "stop" : "length";
@@ -1001,8 +1085,11 @@ void handle_chat_completions(int fd, ServerContext& srv, const HttpRequest& req)
             << ",\"created\":" << created
             << ",\"model\":" << json_escape(kModelId)
             << ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":"
-            << json_escape(text)
-            << "},\"finish_reason\":" << json_escape(finish_reason) << "}]"
+            << json_escape(text);
+        if (!reasoning_text.empty()) {
+            oss << ",\"reasoning_content\":" << json_escape(reasoning_text);
+        }
+        oss << "},\"finish_reason\":" << json_escape(finish_reason) << "}]"
             << ",\"usage\":" << build_usage_json(stats.prompt_tokens, comp_tokens)
             << ",\"timings\":" << build_timings_json(stats)
             << '}';
@@ -1034,10 +1121,26 @@ void handle_chat_completions(int fd, ServerContext& srv, const HttpRequest& req)
 
     if (!send_chunk("{\"role\":\"assistant\",\"content\":\"\"}", nullptr, nullptr, 0)) return;
 
-    Utf8StreamBuffer utf8_buf;
+    Utf8StreamBuffer utf8_content;
+    Utf8StreamBuffer utf8_reasoning;
+    MuseReasoningSplitter splitter(split_reasoning);
     glimmer385::GenerationStats stats;
     std::vector<int32_t> out_ids;
     bool client_alive = true;
+
+    auto emit_piece = [&](bool is_reasoning, std::string_view piece) -> bool {
+        Utf8StreamBuffer& buf = is_reasoning ? utf8_reasoning : utf8_content;
+        const std::string ready = buf.push(piece);
+        if (!ready.empty()) {
+            const char* field = is_reasoning ? "{\"reasoning_content\":" : "{\"content\":";
+            const std::string delta = std::string(field) + json_escape(ready) + "}";
+            if (!send_chunk(delta, nullptr, nullptr, 0)) {
+                client_alive = false;
+                return false;
+            }
+        }
+        return true;
+    };
 
     try {
         out_ids = srv.engine.generate(
@@ -1045,15 +1148,7 @@ void handle_chat_completions(int fd, ServerContext& srv, const HttpRequest& req)
             [&](int32_t id) {
                 if (g_shutdown.load(std::memory_order_relaxed)) return false;
                 if (srv.tok.is_eos(id)) return true;
-                const std::string ready = utf8_buf.push(srv.tok.decode_token(id, false));
-                if (!ready.empty()) {
-                    const std::string delta = std::string("{\"content\":") + json_escape(ready) + "}";
-                    if (!send_chunk(delta, nullptr, nullptr, 0)) {
-                        client_alive = false;
-                        return false;
-                    }
-                }
-                return true;
+                return splitter.push(srv.tok.decode_token(id, false), emit_piece);
             });
     } catch (const std::exception& e) {
         std::fprintf(stderr, "[glimmer-server] Stream generation error: %s\n", e.what());
@@ -1061,7 +1156,17 @@ void handle_chat_completions(int fd, ServerContext& srv, const HttpRequest& req)
     }
 
     if (client_alive) {
-        const std::string tail = utf8_buf.flush();
+        client_alive = splitter.flush(emit_piece);
+    }
+    if (client_alive) {
+        const std::string r_tail = utf8_reasoning.flush();
+        if (!r_tail.empty()) {
+            const std::string delta = std::string("{\"reasoning_content\":") + json_escape(r_tail) + "}";
+            client_alive = send_chunk(delta, nullptr, nullptr, 0);
+        }
+    }
+    if (client_alive) {
+        const std::string tail = utf8_content.flush();
         if (!tail.empty()) {
             const std::string delta = std::string("{\"content\":") + json_escape(tail) + "}";
             client_alive = send_chunk(delta, nullptr, nullptr, 0);
@@ -1387,7 +1492,7 @@ int main(int argc, char** argv) {
             else if (a == "--tokenizer") tok_path = need_val("--tokenizer");
             else if (a == "--host") host = need_val("--host");
             else if (a == "--port") port = std::stoi(need_val("--port"));
-            else if (a == "--max-ctx") max_ctx = std::stoi(need_val("--max-ctx"));
+            else if (a == "--max-ctx" || a == "--ctx") max_ctx = std::stoi(need_val("--ctx"));
             else if (a == "--prefill-chunk") prefill_chunk = std::stoi(need_val("--prefill-chunk"));
             else if (a == "--kv-format") {
                 const std::string f = need_val("--kv-format");

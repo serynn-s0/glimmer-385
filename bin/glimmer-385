@@ -1,0 +1,487 @@
+#!/usr/bin/env python3
+"""glimmer-385 unified CLI: one-shot inference, OpenAI server, pi harness, and HF model download."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+DEFAULT_HF_REPO = "duckking032/glimmer-385"
+MODEL_ID = "muse-glimmer-1.5-30b-int4"
+TARGET_FILENAME = "muse-glimmer-1.5-30b-int4.g385"
+DRAFT_FILENAME = "dflash2-muse-glimmer-1.5-30b-int4.g385"
+VISION_FILENAME = "vision-muse-glimmer-1.5-30b-int4.g385"
+TOKENIZER_FILENAME = "tokenizer.json"
+
+
+def repo_root() -> Path:
+    return Path(__file__).resolve().parent.parent
+
+
+def find_binary(name: str) -> Path:
+    root = repo_root()
+    candidates = [
+        root / "build" / "src" / "engine" / name,
+        root / "build" / name,
+        Path("/usr/local/bin") / name,
+        Path.home() / ".local" / "bin" / name,
+    ]
+    for p in candidates:
+        if p.is_file() and os.access(p, os.X_OK):
+            return p
+    found = shutil.which(name)
+    if found:
+        return Path(found)
+    sys.exit(
+        f"[glimmer-385] ERROR: Could not find '{name}'. Build it first:\n"
+        f"  cmake -S {root} -B {root}/build -DCMAKE_BUILD_TYPE=Release && cmake --build {root}/build -j"
+    )
+
+
+def default_model_search_dirs(explicit_dir: str | None = None) -> list[Path]:
+    dirs: list[Path] = []
+    if explicit_dir:
+        dirs.append(Path(explicit_dir).expanduser())
+    env_dir = os.environ.get("GLIMMER385_MODEL_DIR")
+    if env_dir:
+        dirs.append(Path(env_dir).expanduser())
+    home = Path.home()
+    dirs.extend([
+        home / "models" / "muse-glimmer-1.5" / "g385",
+        home / "models" / "muse-glimmer-1.5" / "int4",
+        home / "models" / "muse-glimmer-1.5",
+        home / ".local" / "share" / "glimmer-385" / "models",
+        home / ".cache" / "glimmer-385" / "models",
+    ])
+    return dirs
+
+
+def resolve_asset(explicit: str | None, filename: str, model_dir: str | None, required: bool = True) -> Path | None:
+    if explicit:
+        p = Path(explicit).expanduser()
+        if not p.is_file():
+            sys.exit(f"[glimmer-385] ERROR: File not found: {p}")
+        return p
+    for d in default_model_search_dirs(model_dir):
+        for sub in (d / filename, d / "g385" / filename, d / "int4" / filename):
+            if sub.is_file():
+                return sub
+    if required:
+        sys.exit(
+            f"[glimmer-385] ERROR: Could not find '{filename}'.\n"
+            f"Download checkpoints from Hugging Face with:\n"
+            f"  glimmer-385 download\n"
+            f"Or pass --model / --draft / --tokenizer (or set GLIMMER385_MODEL_DIR)."
+        )
+    return None
+
+
+def add_common_engine_args(parser: argparse.ArgumentParser, default_ctx: int) -> None:
+    g = parser.add_argument_group("model & engine options")
+    g.add_argument("--model-dir", default=None, help="Directory containing .g385 checkpoints and tokenizer.json")
+    g.add_argument("--model", default=None, help=f"Target model .g385 path (default: auto-find {TARGET_FILENAME})")
+    g.add_argument("--draft", default=None, help=f"DFlash-2 drafter .g385 path (default: auto-find {DRAFT_FILENAME})")
+    g.add_argument("--tokenizer", default=None, help=f"Tokenizer JSON path (default: auto-find {TOKENIZER_FILENAME})")
+    g.add_argument("--ctx", "--max-ctx", dest="ctx", type=int, default=default_ctx,
+                   help=f"KV cache context length (default: {default_ctx})")
+    g.add_argument("--kv", "--kv-format", dest="kv_format", choices=("fq4", "q8"), default="fq4",
+                   help="Global NoPE KV cache format: fq4 (default) or q8")
+    g.add_argument("--prefill-chunk", type=int, default=0,
+                   help="Prefill chunk size 1..2048 (default: auto: 512 GPU / 1024 Hybrid NPU)")
+    g.add_argument("--no-dflash", action="store_true", help="Disable DFlash-2 speculative decoding")
+    g.add_argument("--no-graph", action="store_true", help="Disable hipGraph capture")
+    g.add_argument("--mmap", action="store_true", help="Use MMAP_READONLY instead of HSA SHARED_POOL")
+    g.add_argument("--npu", "--npu-prefill", dest="npu_prefill", action="store_true",
+                   help="Enable zero-copy Hybrid GPU+NPU prefill (best under ~40 W sustained power)")
+    g.add_argument("--npu-kernels", default=None, help="Directory containing compiled aie2p NPU kernels")
+    g.add_argument("--npu-m-tile", type=int, choices=(128, 256), default=0, help="NPU M-tile variant (128 or 256)")
+    g.add_argument("--npu-shapes", choices=("mlp", "all"), default="mlp", help="NPU offloaded shapes (default: mlp)")
+    g.add_argument("--npu-split", type=int, default=0, help="Override NPU rows per hybrid GEMM (0 = auto)")
+
+
+def build_engine_flags(args: argparse.Namespace) -> list[str]:
+    model_p = resolve_asset(args.model, TARGET_FILENAME, args.model_dir, required=True)
+    tok_p = resolve_asset(args.tokenizer, TOKENIZER_FILENAME, args.model_dir, required=True)
+    draft_p = None if args.no_dflash else resolve_asset(args.draft, DRAFT_FILENAME, args.model_dir, required=False)
+
+    flags = [
+        "--model", str(model_p),
+        "--tokenizer", str(tok_p),
+        "--max-ctx", str(args.ctx),
+        "--kv-format", args.kv_format,
+    ]
+    if draft_p is not None:
+        flags += ["--draft", str(draft_p)]
+    if args.no_dflash:
+        flags.append("--no-dflash")
+    if args.no_graph:
+        flags.append("--no-graph")
+    if args.mmap:
+        flags.append("--mmap")
+    if args.prefill_chunk > 0:
+        flags += ["--prefill-chunk", str(args.prefill_chunk)]
+    if args.npu_prefill:
+        flags.append("--npu-prefill")
+        kdir = args.npu_kernels
+        if not kdir:
+            default_kdir = repo_root() / "build" / "npu_kernels"
+            if default_kdir.is_dir():
+                kdir = str(default_kdir)
+        if kdir:
+            flags += ["--npu-kernels", kdir]
+        if args.npu_m_tile:
+            flags += ["--npu-m-tile", str(args.npu_m_tile)]
+        if args.npu_shapes:
+            flags += ["--npu-shapes", args.npu_shapes]
+        if args.npu_split > 0:
+            flags += ["--npu-split", str(args.npu_split)]
+    return flags
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    cli_bin = find_binary("glimmer-cli")
+    prompt = " ".join(args.prompt).strip() if args.prompt else ""
+    if not prompt and not sys.stdin.isatty():
+        prompt = sys.stdin.read().strip()
+    if not prompt:
+        sys.exit("[glimmer-385] ERROR: Provide a prompt (or pipe one on stdin). Try: glimmer-385 --help")
+
+    cmd = [str(cli_bin)] + build_engine_flags(args)
+    cmd += [
+        "--prompt", prompt,
+        "--max-tokens", str(args.max_tokens),
+        "--temp", str(args.temp),
+        "--top-p", str(args.top_p),
+        "--top-k", str(args.top_k),
+        "--seed", str(args.seed),
+    ]
+    if not args.raw:
+        cmd.append("--chat")
+    if args.system:
+        cmd += ["--system", args.system]
+    if args.reasoning:
+        cmd += ["--reasoning-effort", args.reasoning]
+    if args.no_bos:
+        cmd.append("--no-bos")
+    if args.profile:
+        cmd.append("--profile")
+    if args.print_ids:
+        cmd.append("--print-ids")
+
+    return subprocess.call(cmd)
+
+
+def cmd_serve(args: argparse.Namespace) -> int:
+    srv_bin = find_binary("glimmer-server")
+    cmd = [str(srv_bin)] + build_engine_flags(args) + [
+        "--host", args.host,
+        "--port", str(args.port),
+    ]
+    os.execv(str(srv_bin), cmd)
+    return 0
+
+
+def pick_free_port(host: str, preferred: int) -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            s.bind((host, preferred))
+            return preferred
+        except OSError:
+            s.bind((host, 0))
+            return int(s.getsockname()[1])
+
+
+def update_pi_models_json(agent_dir: Path, base_url: str, ctx: int, max_tokens: int) -> Path:
+    agent_dir.mkdir(parents=True, exist_ok=True)
+    models_path = agent_dir / "models.json"
+    data: dict = {}
+    if models_path.is_file():
+        try:
+            data = json.loads(models_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            sys.exit(f"[glimmer-385] ERROR: Existing {models_path} is not valid JSON: {exc}")
+    if not isinstance(data, dict):
+        data = {}
+    providers = data.setdefault("providers", {})
+    if not isinstance(providers, dict):
+        providers = {}
+        data["providers"] = providers
+
+    providers["glimmer-385"] = {
+        "name": "glimmer-385 (Strix Halo)",
+        "baseUrl": base_url,
+        "apiKey": "glimmer-385-local",
+        "api": "openai-completions",
+        "models": [
+            {
+                "id": MODEL_ID,
+                "name": "Muse Glimmer 1.5 30B INT4 (glimmer-385)",
+                "reasoning": True,
+                "input": ["text"],
+                "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+                "contextWindow": ctx,
+                "maxTokens": max_tokens,
+                "compat": {
+                    "supportsStore": False,
+                    "supportsDeveloperRole": False,
+                    "supportsReasoningEffort": True,
+                    "supportsUsageInStreaming": True,
+                    "maxTokensField": "max_tokens",
+                },
+            }
+        ],
+    }
+
+    tmp_path = models_path.with_suffix(".json.tmp")
+    tmp_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp_path, models_path)
+    return models_path
+
+
+def wait_for_health(url: str, proc: subprocess.Popen[bytes], timeout_s: float = 120.0) -> None:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            sys.exit(f"[glimmer-385] ERROR: glimmer-server exited early with code {proc.returncode}")
+        try:
+            with urllib.request.urlopen(url, timeout=1.0) as resp:
+                if resp.status == 200:
+                    return
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError):
+            pass
+        time.sleep(0.25)
+    sys.exit(f"[glimmer-385] ERROR: Timed out waiting for glimmer-server at {url}")
+
+
+def cmd_pi(args: argparse.Namespace, extra_pi_args: list[str]) -> int:
+    pi_bin = shutil.which("pi")
+    if not pi_bin:
+        sys.exit("[glimmer-385] ERROR: 'pi' was not found on PATH. Install @earendil-works/pi-coding-agent first.")
+    srv_bin = find_binary("glimmer-server")
+
+    host = args.host
+    port = args.port if args.port > 0 else pick_free_port(host, 18080)
+    base_url = f"http://{host}:{port}/v1"
+    health_url = f"http://{host}:{port}/health"
+
+    agent_dir = Path(args.agent_dir or os.environ.get("PI_CODING_AGENT_DIR") or (Path.home() / ".pi" / "agent")).expanduser()
+    max_out = min(args.max_tokens, max(256, args.ctx // 2))
+    update_pi_models_json(agent_dir, base_url, args.ctx, max_out)
+
+    srv_cmd = [str(srv_bin)] + build_engine_flags(args) + ["--host", host, "--port", str(port)]
+    log_path = Path(args.server_log).expanduser() if args.server_log else Path(f"/tmp/glimmer-385-server-{port}.log")
+    log_file = open(log_path, "wb")
+
+    print(f"[glimmer-385] Starting local server on {base_url} (ctx={args.ctx}, kv={args.kv_format}, log={log_path})...", file=sys.stderr)
+    srv_proc = subprocess.Popen(srv_cmd, stdout=log_file, stderr=subprocess.STDOUT, start_new_session=True)
+
+    def shutdown_server() -> None:
+        if srv_proc.poll() is None:
+            try:
+                srv_proc.send_signal(signal.SIGTERM)
+                srv_proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                srv_proc.kill()
+                srv_proc.wait(timeout=2.0)
+            except OSError:
+                pass
+        log_file.close()
+
+    try:
+        try:
+            wait_for_health(health_url, srv_proc, timeout_s=180.0)
+        except SystemExit:
+            log_file.flush()
+            tail = log_path.read_text(encoding="utf-8", errors="replace")[-2000:]
+            if tail:
+                print(tail, file=sys.stderr)
+            raise
+
+        pi_cmd = [
+            pi_bin,
+            "--provider", "glimmer-385",
+            "--model", MODEL_ID,
+            "--agent-dir", str(agent_dir),
+        ]
+        if args.thinking:
+            pi_cmd += ["--thinking", args.thinking]
+        if args.no_tools:
+            pi_cmd.append("--no-tools")
+        if extra_pi_args and extra_pi_args[0] == "--":
+            extra_pi_args = extra_pi_args[1:]
+        pi_cmd += extra_pi_args
+
+        print(f"[glimmer-385] Ready — launching pi ({MODEL_ID}, ctx={args.ctx})", file=sys.stderr)
+        return subprocess.call(pi_cmd)
+    finally:
+        shutdown_server()
+
+
+def download_file_http(url: str, dest: Path, token: str | None = None) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_suffix(dest.suffix + ".part")
+    existing = tmp.stat().st_size if tmp.exists() else 0
+    headers = {"User-Agent": "glimmer-385-cli/1.0"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    if existing > 0:
+        headers["Range"] = f"bytes={existing}-"
+
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req) as resp:
+        total = resp.headers.get("Content-Length")
+        total_bytes = (int(total) + existing) if total and resp.status == 206 else (int(total) if total else 0)
+        mode = "ab" if resp.status == 206 else "wb"
+        written = existing if resp.status == 206 else 0
+        t0 = time.monotonic()
+        with open(tmp, mode) as out:
+            while True:
+                chunk = resp.read(4 * 1024 * 1024)
+                if not chunk:
+                    break
+                out.write(chunk)
+                written += len(chunk)
+                dt = max(1e-3, time.monotonic() - t0)
+                mb_s = (written - (existing if resp.status == 206 else 0)) / (1024 * 1024 * dt)
+                if total_bytes > 0:
+                    pct = 100.0 * written / total_bytes
+                    print(f"\r  {dest.name}: {written/(1024**3):.2f}/{total_bytes/(1024**3):.2f} GiB ({pct:5.1f}%) {mb_s:5.1f} MiB/s", end="", file=sys.stderr, flush=True)
+        print("", file=sys.stderr)
+    os.replace(tmp, dest)
+
+
+def cmd_download(args: argparse.Namespace) -> int:
+    out_dir = Path(args.dir).expanduser()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    files = [TOKENIZER_FILENAME, "config.json", DRAFT_FILENAME, TARGET_FILENAME]
+    if args.with_vision:
+        files.append(VISION_FILENAME)
+
+    token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+    print(f"[glimmer-385] Downloading from https://huggingface.co/{args.repo} -> {out_dir}", file=sys.stderr)
+
+    try:
+        from huggingface_hub import hf_hub_download  # type: ignore
+
+        for fname in files:
+            print(f"  fetching {fname}...", file=sys.stderr)
+            hf_hub_download(repo_id=args.repo, filename=fname, local_dir=str(out_dir), token=token)
+    except ImportError:
+        for fname in files:
+            dest = out_dir / fname
+            if dest.is_file() and not args.force:
+                print(f"  {fname}: already exists (skipping)", file=sys.stderr)
+                continue
+            url = f"https://huggingface.co/{args.repo}/resolve/main/{fname}"
+            download_file_http(url, dest, token=token)
+
+    print(f"[glimmer-385] Done. Set GLIMMER385_MODEL_DIR={out_dir} (or pass --model-dir {out_dir}).", file=sys.stderr)
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="glimmer-385",
+        description="Muse Glimmer 1.5 30B INT4 inference engine for AMD Strix Halo (gfx1151 + aie2p).",
+        epilog=(
+            "Examples:\n"
+            "  glimmer-385 \"Explain RDNA 3.5 wave32 WMMA in 3 bullets.\"\n"
+            "  glimmer-385 run --ctx 16384 --reasoning low --temp 0 \"Write Dijkstra in Python.\"\n"
+            "  glimmer-385 serve --ctx 16384 --port 8080\n"
+            "  glimmer-385 pi --ctx 16384 --thinking low\n"
+            "  glimmer-385 download\n"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    sub = p.add_subparsers(dest="subcmd")
+
+    # run
+    p_run = sub.add_parser("run", help="Run a one-shot prompt via glimmer-cli (default if omitted)")
+    add_common_engine_args(p_run, default_ctx=8192)
+    g_gen = p_run.add_argument_group("generation options")
+    g_gen.add_argument("--max-tokens", type=int, default=1024, help="Max new tokens to generate (default: 1024)")
+    g_gen.add_argument("--temp", type=float, default=1.0, help="Sampling temperature, 0 = greedy (default: 1.0)")
+    g_gen.add_argument("--top-p", type=float, default=0.95, help="Nucleus top-p (default: 0.95)")
+    g_gen.add_argument("--top-k", type=int, default=64, help="Top-k cutoff, 0 = disabled (default: 64)")
+    g_gen.add_argument("--seed", type=int, default=42, help="PRNG seed (default: 42)")
+    g_gen.add_argument("--reasoning", "--reasoning-effort", dest="reasoning",
+                       choices=("none", "low", "medium", "high", "xhigh"), default=None,
+                       help="Reasoning effort (default: none)")
+    g_gen.add_argument("--system", default=None, help="Optional system prompt")
+    g_gen.add_argument("--raw", "--no-chat", dest="raw", action="store_true",
+                       help="Send raw prompt without chat template")
+    g_gen.add_argument("--no-bos", action="store_true", help="Do not prepend <|begin_of_text|>")
+    g_gen.add_argument("--profile", action="store_true", help="Print per-stage GPU timing breakdown")
+    g_gen.add_argument("--print-ids", action="store_true", help="Print generated token IDs to stderr")
+    p_run.add_argument("prompt", nargs="*", help="Prompt text (or pipe via stdin)")
+
+    # serve
+    p_srv = sub.add_parser("serve", help="Start the local OpenAI-compatible HTTP/SSE server")
+    add_common_engine_args(p_srv, default_ctx=16384)
+    p_srv.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
+    p_srv.add_argument("--port", type=int, default=8080, help="TCP port (default: 8080)")
+
+    # pi
+    p_pi = sub.add_parser("pi", help="Start glimmer-server and launch the model inside the pi harness")
+    add_common_engine_args(p_pi, default_ctx=16384)
+    p_pi.add_argument("--max-tokens", type=int, default=4096, help="Max output tokens advertised to pi (default: 4096)")
+    p_pi.add_argument("--thinking", "--reasoning", dest="thinking",
+                      choices=("off", "minimal", "low", "medium", "high", "xhigh", "max"), default=None,
+                      help="Initial pi thinking level")
+    p_pi.add_argument("--no-tools", action="store_true", help="Pass --no-tools to pi (pure chat mode)")
+    p_pi.add_argument("--host", default="127.0.0.1", help="Local server bind host (default: 127.0.0.1)")
+    p_pi.add_argument("--port", type=int, default=0, help="Local server port (default: auto near 18080)")
+    p_pi.add_argument("--agent-dir", default=None, help="pi agent config directory (default: ~/.pi/agent)")
+    p_pi.add_argument("--server-log", default=None, help="Path for background glimmer-server log")
+
+    # download
+    p_dl = sub.add_parser("download", help=f"Download .g385 checkpoints from Hugging Face ({DEFAULT_HF_REPO})")
+    p_dl.add_argument("--repo", default=DEFAULT_HF_REPO, help=f"HF model repo (default: {DEFAULT_HF_REPO})")
+    p_dl.add_argument("--dir", default=str(Path.home() / "models" / "muse-glimmer-1.5" / "g385"),
+                      help="Destination directory")
+    p_dl.add_argument("--with-vision", action="store_true", help="Also download the 1.54 GiB vision .g385")
+    p_dl.add_argument("--force", action="store_true", help="Re-download existing files")
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    parser = build_parser()
+
+    if not raw_argv or raw_argv[0] in ("-h", "--help"):
+        parser.print_help()
+        return 0
+
+    known_subcmds = {"run", "serve", "pi", "download"}
+    if raw_argv[0] not in known_subcmds:
+        raw_argv = ["run"] + raw_argv
+
+    if raw_argv[0] == "pi":
+        args, extra = parser.parse_known_args(raw_argv)
+        return cmd_pi(args, extra)
+
+    args = parser.parse_args(raw_argv)
+    if args.subcmd == "run":
+        return cmd_run(args)
+    if args.subcmd == "serve":
+        return cmd_serve(args)
+    if args.subcmd == "download":
+        return cmd_download(args)
+    parser.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

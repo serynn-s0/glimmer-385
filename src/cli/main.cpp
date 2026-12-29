@@ -96,7 +96,7 @@ int main(int argc, char** argv) {
             else if (a == "--reasoning-effort") { reasoning_effort = need_val("--reasoning-effort"); use_chat = true; }
             else if (a == "--no-bos") add_bos = false;
             else if (a == "--max-tokens") max_tokens = std::stoi(need_val("--max-tokens"));
-            else if (a == "--max-ctx") max_ctx = std::stoi(need_val("--max-ctx"));
+            else if (a == "--max-ctx" || a == "--ctx") max_ctx = std::stoi(need_val("--ctx"));
             else if (a == "--prefill-chunk") prefill_chunk = std::stoi(need_val("--prefill-chunk"));
             else if (a == "--kv-format") {
                 const std::string f = need_val("--kv-format");
