@@ -152,7 +152,7 @@ __device__ __forceinline__ uint4 w16_load_nt_u4(const void* p) {
     return make_uint4(v[0], v[1], v[2], v[3]);
 }
 
-template <typename OutT, int NW_N, bool NT_LOAD, bool WRITE_PARTIAL, int MIN_BLK>
+template <typename OutT, int NW_N, bool NT_LOAD, bool WRITE_PARTIAL, int MIN_BLK, bool APPLY_EPILOGUE = false>
 __global__ __launch_bounds__(NW_N * 32, MIN_BLK) void gemm_fq4_w4a16_m16_u4_k256_kernel(
     const uint8_t* __restrict__ W_packed,
     const __half* __restrict__ W_scale,
@@ -164,7 +164,9 @@ __global__ __launch_bounds__(NW_N * 32, MIN_BLK) void gemm_fq4_w4a16_m16_u4_k256
     int N,
     int K,
     int packed_row_stride_bytes,
-    int g256_per_split) {
+    int g256_per_split,
+    float out_mul = 1.0f,
+    float softcap = 0.0f) {
     constexpr int BN = NW_N * 16;
     constexpr int THREADS = NW_N * 32;
     constexpr int BK = 256;
@@ -307,10 +309,18 @@ __global__ __launch_bounds__(NW_N * 32, MIN_BLK) void gemm_fq4_w4a16_m16_u4_k256
                 if (m < M) pbase[static_cast<int64_t>(m) * N + out_n] = acc[i];
             }
         } else {
+            const float inv_cap = (APPLY_EPILOGUE && softcap > 0.0f) ? (1.0f / softcap) : 0.0f;
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 const int m = lg + 2 * i;
-                if (m < M) store_out(&y[static_cast<int64_t>(m) * N + out_n], acc[i]);
+                if (m < M) {
+                    float v = acc[i];
+                    if constexpr (APPLY_EPILOGUE && std::is_same_v<OutT, float>) {
+                        v *= out_mul;
+                        if (softcap > 0.0f) v = tanhf(v * inv_cap) * softcap;
+                    }
+                    store_out(&y[static_cast<int64_t>(m) * N + out_n], v);
+                }
             }
         }
     }
@@ -562,14 +572,32 @@ __global__ void w4a16_splitk_reduce_kernel(
     const float* __restrict__ partials,
     OutT* __restrict__ y,
     int total_elems,
-    int split_k) {
+    int split_k,
+    float out_mul = 1.0f,
+    float softcap = 0.0f) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= total_elems) return;
     float acc = 0.0f;
     for (int s = 0; s < split_k; ++s) {
         acc += partials[static_cast<int64_t>(s) * total_elems + idx];
     }
+    if constexpr (std::is_same_v<OutT, float>) {
+        if (out_mul != 1.0f) acc *= out_mul;
+        if (softcap > 0.0f) acc = tanhf(acc * (1.0f / softcap)) * softcap;
+    }
     store_out(&y[idx], acc);
+}
+
+__global__ void w4a16_epilogue_f32_kernel(
+    float* __restrict__ y,
+    int64_t total_elems,
+    float out_mul,
+    float softcap) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total_elems) return;
+    float v = y[idx] * out_mul;
+    if (softcap > 0.0f) v = tanhf(v * (1.0f / softcap)) * softcap;
+    y[idx] = v;
 }
 
 // -----------------------------------------------------------------------------
@@ -747,12 +775,27 @@ hipError_t launch_w4a16_typed(
     int split_k,
     float* splitk_workspace,
     size_t workspace_bytes,
+    float out_mul,
+    float softcap,
     hipStream_t stream) {
+    const bool has_epi = std::is_same_v<OutT, float> && (out_mul != 1.0f || softcap > 0.0f);
+    auto maybe_apply_epi = [&]() -> hipError_t {
+        if (!has_epi) return hipSuccess;
+        if constexpr (std::is_same_v<OutT, float>) {
+            const int64_t total = static_cast<int64_t>(M) * N;
+            w4a16_epilogue_f32_kernel<<<static_cast<unsigned>((total + 255) / 256), 256, 0, stream>>>(
+                y, total, out_mul, softcap);
+            return hipGetLastError();
+        }
+        return hipSuccess;
+    };
     if (M == 1) {
         dim3 grid((N + 3) / 4);
         gemv_fq4_w4a16_kernel<OutT, GROUP_SIZE><<<grid, 128, 0, stream>>>(
             W_packed, W_scale, W_offset, x, y, N, K, stride);
-        return hipGetLastError();
+        hipError_t err = hipGetLastError();
+        if (err != hipSuccess) return err;
+        return maybe_apply_epi();
     }
 
     if (M <= 16) {
@@ -799,17 +842,29 @@ hipError_t launch_w4a16_typed(
                     if (err != hipSuccess) return err;
                     const int total = M * N;
                     w4a16_splitk_reduce_kernel<OutT><<<(total + 255) / 256, 256, 0, stream>>>(
-                        splitk_workspace, y, total, actual_sk);
+                        splitk_workspace, y, total, actual_sk, out_mul, softcap);
                     return hipGetLastError();
                 }
-                if (use_nt) {
-                    gemm_fq4_w4a16_m16_u4_k256_kernel<OutT, 8, true, false, 2><<<grid, 256, 0, stream>>>(
-                        W_packed, W_scale, W_offset, x, y, nullptr,
-                        M, N, K, stride, g256_per_split);
+                if (has_epi) {
+                    if (use_nt) {
+                        gemm_fq4_w4a16_m16_u4_k256_kernel<OutT, 8, true, false, 2, true><<<grid, 256, 0, stream>>>(
+                            W_packed, W_scale, W_offset, x, y, nullptr,
+                            M, N, K, stride, g256_per_split, out_mul, softcap);
+                    } else {
+                        gemm_fq4_w4a16_m16_u4_k256_kernel<OutT, 8, false, false, 2, true><<<grid, 256, 0, stream>>>(
+                            W_packed, W_scale, W_offset, x, y, nullptr,
+                            M, N, K, stride, g256_per_split, out_mul, softcap);
+                    }
                 } else {
-                    gemm_fq4_w4a16_m16_u4_k256_kernel<OutT, 8, false, false, 2><<<grid, 256, 0, stream>>>(
-                        W_packed, W_scale, W_offset, x, y, nullptr,
-                        M, N, K, stride, g256_per_split);
+                    if (use_nt) {
+                        gemm_fq4_w4a16_m16_u4_k256_kernel<OutT, 8, true, false, 2, false><<<grid, 256, 0, stream>>>(
+                            W_packed, W_scale, W_offset, x, y, nullptr,
+                            M, N, K, stride, g256_per_split);
+                    } else {
+                        gemm_fq4_w4a16_m16_u4_k256_kernel<OutT, 8, false, false, 2, false><<<grid, 256, 0, stream>>>(
+                            W_packed, W_scale, W_offset, x, y, nullptr,
+                            M, N, K, stride, g256_per_split);
+                    }
                 }
                 return hipGetLastError();
             }
@@ -865,7 +920,7 @@ hipError_t launch_w4a16_typed(
             if (err != hipSuccess) return err;
             const int total = M * N;
             w4a16_splitk_reduce_kernel<OutT><<<(total + 255) / 256, 256, 0, stream>>>(
-                splitk_workspace, y, total, actual_sk);
+                splitk_workspace, y, total, actual_sk, out_mul, softcap);
             return hipGetLastError();
         }
         if (nw_n == 2) {
@@ -881,13 +936,17 @@ hipError_t launch_w4a16_typed(
                 W_packed, W_scale, W_offset, x, y, nullptr,
                 M, N, K, stride, g256_per_split);
         }
-        return hipGetLastError();
+        hipError_t err = hipGetLastError();
+        if (err != hipSuccess) return err;
+        return maybe_apply_epi();
     }
 
     dim3 grid((N + 63) / 64, (M + 63) / 64);
     gemm_fq4_w4a16_prefill_kernel<OutT, GROUP_SIZE><<<grid, 128, 0, stream>>>(
         W_packed, W_scale, W_offset, x, y, M, N, K, stride);
-    return hipGetLastError();
+    hipError_t err = hipGetLastError();
+    if (err != hipSuccess) return err;
+    return maybe_apply_epi();
 }
 
 template <typename OutT>
@@ -905,7 +964,9 @@ hipError_t launch_w4a16(
     int packed_row_stride_bytes,
     int split_k,
     float* splitk_workspace,
-    size_t workspace_bytes) {
+    size_t workspace_bytes,
+    float out_mul = 1.0f,
+    float softcap = 0.0f) {
     if (!W_packed || !W_scale || !W_offset || !x || !y || M <= 0 || N <= 0 || K <= 0) {
         return hipErrorInvalidValue;
     }
@@ -923,14 +984,14 @@ hipError_t launch_w4a16(
     }
     if (group_size == 32) {
         return launch_w4a16_typed<OutT, 32>(
-            W_packed, W_scale, W_offset, x, y, M, N, K, stride, split_k, splitk_workspace, workspace_bytes, stream);
+            W_packed, W_scale, W_offset, x, y, M, N, K, stride, split_k, splitk_workspace, workspace_bytes, out_mul, softcap, stream);
     }
     if (group_size == 64) {
         return launch_w4a16_typed<OutT, 64>(
-            W_packed, W_scale, W_offset, x, y, M, N, K, stride, split_k, splitk_workspace, workspace_bytes, stream);
+            W_packed, W_scale, W_offset, x, y, M, N, K, stride, split_k, splitk_workspace, workspace_bytes, out_mul, softcap, stream);
     }
     return launch_w4a16_typed<OutT, 256>(
-        W_packed, W_scale, W_offset, x, y, M, N, K, stride, split_k, splitk_workspace, workspace_bytes, stream);
+        W_packed, W_scale, W_offset, x, y, M, N, K, stride, split_k, splitk_workspace, workspace_bytes, out_mul, softcap, stream);
 }
 
 }  // namespace
@@ -968,9 +1029,12 @@ hipError_t gemm_fq4_w4a16_f32(
     int packed_row_stride_bytes,
     int split_k,
     float* splitk_workspace,
-    size_t workspace_bytes) {
+    size_t workspace_bytes,
+    float out_mul,
+    float softcap) {
     return launch_w4a16(W_packed, W_scale, W_offset, x, y, M, N, K, group_size,
-                        stream, packed_row_stride_bytes, split_k, splitk_workspace, workspace_bytes);
+                        stream, packed_row_stride_bytes, split_k, splitk_workspace, workspace_bytes,
+                        out_mul, softcap);
 }
 
 }  // namespace glimmer385::gpu

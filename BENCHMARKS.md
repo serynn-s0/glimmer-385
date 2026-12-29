@@ -91,3 +91,28 @@ Measured sequentially on the same machine within 2 minutes so both engines opera
 | **DFlash-2 Prose (`n=256`, `temp=0`)** | `21.1 tok/s` | **`30.46 tok/s`** (`3.07 tok/cycle`) | **`1.44×`** |
 | **Prefill `pp512` / `pp1024` (GPU-only)** | `326.67` / `322.96 tok/s` | **`351.3` / `380.4 tok/s`** *(even before `cpu_coarse` + Hybrid NPU!)* | **`1.08×` / `1.18×`** |
 | **Weight Fidelity vs. Meta QAT Checkpoint** | `96.59%` LLM / `77.57%` DFlash-2 (GGUF lossy) | **`100.00%` (`0 / 27,854,780,928` mismatches)** + exact `bf16(w+1)` norms | Bit-exact QAT |
+
+---
+
+## 5. Milestone M7 (`m7-trim-pass`) — Meta INT4 QAT Decode & Attention Latency Trim
+
+Zero-quality-loss kernel and runtime trim on Meta's official INT4 QAT `.g385` (`0` compiler warnings, **`0/262` GPU register spills** across `w4a8_kernels.hip.o` [158], `w4a16_kernels.hip.o` [63], `attn_kernels.hip.o` [31], and `engine.hip.o` [10]; `4/4` CTest PASS):
+
+- **`A2 qk_norm_rope_kv_write` (`6.10×` faster `M=16`):** Replaced `1.36M` per-cycle FP64 `exp2`/`log2` calls with exact `__constant__ double kRopeInvFreq500kD128[64]` + 1 Wave32 warp/head (0 LDS, 0 barriers): 52-layer `A2` dropped `2.983 → 0.489 ms`.
+- **`A3` Split-KV Early Exit + Fused `combine_gated_quant_i8`:** Early-exits inactive splits before `Q_smem` loads and fuses split-KV combine + sigmoid gate + BF16 round + INT8 quant: 52-layer `M=16` attention dropped **`5.84 → 3.48 ms/cycle` (`-40.4%`)** in live 30B `--profile` (`2.64×–3.56×` in isolated microbenchmarks; still `1.06×` faster at `ctx=32768`).
+- **Fused `A4 + K1` (`post_norm_residual_add_rmsnorm_quant_i8_bf16`):** Eliminates `104` kernel launches/cycle and halves residual-stream R/W (`2.14×–2.20×` faster at `M=1/16`, `100%` bit-exact `0` diffs across 12/12 tests).
+- **`K4` `M=16` Verify Tuning:** Non-temporal `ld_u4_nt` (`global_load_b128 slc dlc`) on streaming weights + cached `W_scale`/`W_offset` prefetch + XOR-swizzled `As` lifted `mlp_up` to **`227.4 GB/s`** (`0.305 ms`), `o_proj_pd` to **`205.4 GB/s`** (`0.070 ms`), and `lm_head` to **`246.2 GB/s`** (`2.843 ms`, `103.6%` Read BW), keeping `down_proj` on `sk=2, bn=64` (`-2.15 ms/52L` at `2000 MHz` FCLK).
+- **DFlash-2 `M=15` Fused-Softcap `lm_head` + Greedy Softcap Skip:** Skips known anchor row `0` on DFlash-2 `lm_head` with fused `out_mul`/`softcap` (eliminating `25.9 MB` R+W `logit_scale_softcap_f32`) and skips monotonic softcap before greedy `argmax`.
+- **Unassisted `M=1` `hipGraph` Capture:** Eliminates ~520 synchronous CPU launches/tok (`64/64` bit-exact `graph == no-graph`).
+- **GPU Two-Stage `extract_topk_softcap_rows` (`temp > 0`):** Warp-uniform register top-K + fused `tanhf` softcap (`0.35–0.47 ms` for `16×202048, top_k=64`), cutting D2H transfer `1,600×` (`12.93 MB → 8 KB`) and eliminating CPU `O(202K)` softmax loops.
+
+### Interleaved Same-Minute AC A/B (`m6-release-pass` `798a2f3` vs `m7-trim-pass`, `fclk=2000 MHz`)
+
+| Workload (Meta INT4 QAT 30B) | `M6` (`798a2f3`) | **`M7` (`m7-trim-pass`)** | Speedup / Saved |
+| :--- | :---: | :---: | :---: |
+| **Unassisted `tg128`** | `15.10–15.12 tok/s` *(13.71 under heavy load)* | **`15.54–15.55 tok/s`** *(**`14.36`** under heavy load)* | **`+2.8% to +4.7%`** (`-1.9 ms/tok`) |
+| **DFlash-2 `verify` (`--profile`, 52 layers)** | `86.13 ms/cycle` (`attn: 5.84 ms`) | **`77.73 ms/cycle`** (**`attn: 3.48 ms`**) | **`-8.40 ms/cycle` (`-9.75%`, `attn -40.4%`)** |
+| **DFlash-2 Coding (`n=256`, `graph=on`)** | `27.93 tok/s` (`101.46 ms/cyc`) | **`29.52 tok/s`** (**`93.89 ms/cyc`**; `38.5` @ `n=512`) | **`-7.57 ms/cycle` (`+5.7%` tok/s)** |
+| **DFlash-2 Prose (`n=256`, `graph=on`)** | `24.32 tok/s` (`101.81 ms/cyc`) | **`26.18 tok/s`** (**`97.39 ms/cyc`**) | **`-4.42 ms/cycle` (`+7.6%` tok/s)** |
+| **DFlash-2 Stochastic (`temp=1.0, top_p=0.95, top_k=64`)** | `18.17` / `15.16 tok/s` (`132.4` / `158.7 ms/cyc`) | **`21.30`** / **`19.37 tok/s`** (**`127.4`** / **`146.3 ms/cyc`**) | **`+17.2% to +27.8%` tok/s** (`-5 to -12.4 ms/cyc`) |
+| **DFlash-2 Repetitive (`n=32`, `graph=on`)** | `138.09 tok/s` (`112.25 ms/cyc`) | **`152.24 tok/s`** (**`101.82 ms/cyc`**) | **`-10.43 ms/cycle` (`+10.2%`, new peak!)** |

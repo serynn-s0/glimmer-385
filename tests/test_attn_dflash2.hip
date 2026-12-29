@@ -1409,6 +1409,147 @@ void test_negative_guards_and_b1_selector() {
     std::printf("[PASS] D4 selector block_size==1 zeroes cand_ids, cand_unary, scores\n");
 }
 
+void test_d_start_pos_graph_parity(std::mt19937& rng) {
+    // Verifies d_start_pos != nullptr with forced large splits (early-exit split clamping
+    // + fused combine_gated_quant_i8) matches single-split host start_pos closely across
+    // short ctx (128, 256) and long ctx (2048).
+    const int nq = 32, nkv = 2, D = 128, q_dim = nq * D, kv_dim = nkv * D;
+    const int qkvg = q_dim + 2 * kv_dim + q_dim;
+    const int M = 16;
+
+    std::uniform_real_distribution<float> dist(-0.8f, 0.8f);
+    std::vector<__hip_bfloat16> h_q(M * q_dim), h_gate(M * q_dim);
+    for (auto& v : h_q) v = __float2bfloat16(dist(rng));
+    for (auto& v : h_gate) v = __float2bfloat16(dist(rng));
+    auto* d_q = dalloc_poison<__hip_bfloat16>(h_q.size());
+    auto* d_gate = dalloc_poison<__hip_bfloat16>(h_gate.size());
+    HIP_CHECK(hipMemcpy(d_q, h_q.data(), h_q.size() * 2, hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(d_gate, h_gate.data(), h_gate.size() * 2, hipMemcpyHostToDevice));
+    auto* d_pos = dalloc_poison<int32_t>(1);
+
+    const size_t ws_bytes = std::max(
+        flash_attn_sliding_workspace_bytes(M, q_dim, 8, D),
+        flash_attn_global_workspace_bytes(M, nq, D, 64));
+    auto* d_ws = dalloc_poison<uint8_t>(ws_bytes);
+
+    auto* d_xq_ref = dalloc_poison<int8_t>(M * q_dim);
+    auto* d_xs_ref = dalloc_poison<__half>(M);
+    auto* d_xsum_ref = dalloc_poison<int32_t>(M * (q_dim / 256));
+    auto* d_g_ref = dalloc_poison<__hip_bfloat16>(M * q_dim);
+
+    auto* d_xq_g = dalloc_poison<int8_t>(M * q_dim);
+    auto* d_xs_g = dalloc_poison<__half>(M);
+    auto* d_xsum_g = dalloc_poison<int32_t>(M * (q_dim / 256));
+    auto* d_g_g = dalloc_poison<__hip_bfloat16>(M * q_dim);
+
+    // 1. SWA-BF16 d_start_pos parity at ctx in {128, 256, 2048} with forced splits=4
+    SlidingKvDevice swa;
+    swa.allocate(2048, nkv, D);
+    {
+        std::vector<__hip_bfloat16> hk(2048 * kv_dim), hv(2048 * kv_dim);
+        for (auto& v : hk) v = __float2bfloat16(dist(rng));
+        for (auto& v : hv) v = __float2bfloat16(dist(rng));
+        HIP_CHECK(hipMemcpy(swa.view.k, hk.data(), hk.size() * 2, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(swa.view.v, hv.data(), hv.size() * 2, hipMemcpyHostToDevice));
+    }
+    for (int ctx : {128, 256, 2048}) {
+        int32_t sp = ctx - M;
+        HIP_CHECK(hipMemcpy(d_pos, &sp, 4, hipMemcpyHostToDevice));
+        HIP_CHECK(flash_attn_sliding_gated_quant_i8(
+            d_q, swa.view, d_gate, q_dim, d_xq_ref, nullptr, nullptr, d_xs_ref, d_xsum_ref,
+            d_ws, ws_bytes, M, sp, nq, D, 256, kGlimmerKqScale, d_g_ref, nullptr, 1, nullptr));
+        HIP_CHECK(flash_attn_sliding_gated_quant_i8(
+            d_q, swa.view, d_gate, q_dim, d_xq_g, nullptr, nullptr, d_xs_g, d_xsum_g,
+            d_ws, ws_bytes, M, 0, nq, D, 256, kGlimmerKqScale, d_g_g, nullptr, 4, d_pos));
+        HIP_CHECK(hipDeviceSynchronize());
+        auto href = ddownload(d_g_ref, M * q_dim);
+        auto hg = ddownload(d_g_g, M * q_dim);
+        auto qref = ddownload(d_xq_ref, M * q_dim);
+        auto qg = ddownload(d_xq_g, M * q_dim);
+        auto sref = ddownload(d_xsum_ref, M * (q_dim / 256));
+        auto sg = ddownload(d_xsum_g, M * (q_dim / 256));
+        float max_diff = 0.0f;
+        int max_qd = 0, sum_bad = 0;
+        for (int i = 0; i < M * q_dim; ++i) {
+            max_diff = std::max(max_diff, std::fabs(__bfloat162float(href[i]) - __bfloat162float(hg[i])));
+            max_qd = std::max(max_qd, std::abs(int(qref[i]) - int(qg[i])));
+        }
+        for (int i = 0; i < M * (q_dim / 256); ++i) {
+            int32_t row = i / (q_dim / 256), grp = i % (q_dim / 256), s = 0;
+            for (int k = 0; k < 256; ++k) s += int32_t(qg[row * q_dim + grp * 256 + k]);
+            if (s != sg[i]) ++sum_bad;
+            (void)sref;
+        }
+        if (max_diff > 1e-2f || max_qd > 2 || sum_bad > 0) {
+            std::fprintf(stderr, "[FAIL] SWA d_start_pos ctx=%d: diff=%.4e qd=%d sum_bad=%d\n", ctx, max_diff, max_qd, sum_bad);
+            std::exit(1);
+        }
+        std::printf("[PASS] A3 SWA d_start_pos parity (ctx=%4d, sp=4 vs 1): max_diff=%.3e qd=%d sum_bad=%d\n",
+                    ctx, max_diff, max_qd, sum_bad);
+    }
+    swa.release();
+
+    // 2. Global FQ4_GS32 d_start_pos parity at ctx in {128, 256, 2048} with forced splits=64
+    GlobalKvDevice glob;
+    glob.allocate(GlobalKvFormat::FQ4_GS32, 2048, nkv);
+    {
+        std::uniform_int_distribution<int> bd(0, 255);
+        std::uniform_real_distribution<float> sd(0.01f, 0.05f), od(-8.0f, -7.0f);
+        std::vector<uint8_t> kp(2048 * nkv * 64), vp(2048 * nkv * 64);
+        std::vector<__half> ks(2048 * nkv * 4), ko(2048 * nkv * 4), vs(2048 * nkv * 4), vo(2048 * nkv * 4);
+        for (size_t i = 0; i < kp.size(); ++i) { kp[i] = uint8_t(bd(rng)); vp[i] = uint8_t(bd(rng)); }
+        for (size_t i = 0; i < ks.size(); ++i) {
+            ks[i] = __float2half_rn(sd(rng)); ko[i] = __float2half_rn(od(rng));
+            vs[i] = __float2half_rn(sd(rng)); vo[i] = __float2half_rn(od(rng));
+        }
+        HIP_CHECK(hipMemcpy(glob.view.k_packed, kp.data(), kp.size(), hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(glob.view.v_packed, vp.data(), vp.size(), hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(glob.view.k_scale, ks.data(), ks.size() * 2, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(glob.view.k_offset, ko.data(), ko.size() * 2, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(glob.view.v_scale, vs.data(), vs.size() * 2, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(glob.view.v_offset, vo.data(), vo.size() * 2, hipMemcpyHostToDevice));
+    }
+    for (int ctx : {128, 256, 2048}) {
+        int32_t sp = ctx - M;
+        HIP_CHECK(hipMemcpy(d_pos, &sp, 4, hipMemcpyHostToDevice));
+        HIP_CHECK(flash_attn_global_gated_quant_i8(
+            d_q, glob.view, d_gate, q_dim, d_xq_ref, nullptr, nullptr, d_xs_ref, d_xsum_ref,
+            d_ws, ws_bytes, M, sp, nq, D, 256, 1, kGlimmerKqScale, d_g_ref, nullptr, nullptr));
+        HIP_CHECK(flash_attn_global_gated_quant_i8(
+            d_q, glob.view, d_gate, q_dim, d_xq_g, nullptr, nullptr, d_xs_g, d_xsum_g,
+            d_ws, ws_bytes, M, 0, nq, D, 256, 64, kGlimmerKqScale, d_g_g, nullptr, d_pos));
+        HIP_CHECK(hipDeviceSynchronize());
+        auto href = ddownload(d_g_ref, M * q_dim);
+        auto hg = ddownload(d_g_g, M * q_dim);
+        auto qref = ddownload(d_xq_ref, M * q_dim);
+        auto qg = ddownload(d_xq_g, M * q_dim);
+        auto sg = ddownload(d_xsum_g, M * (q_dim / 256));
+        float max_diff = 0.0f;
+        int max_qd = 0, sum_bad = 0;
+        for (int i = 0; i < M * q_dim; ++i) {
+            max_diff = std::max(max_diff, std::fabs(__bfloat162float(href[i]) - __bfloat162float(hg[i])));
+            max_qd = std::max(max_qd, std::abs(int(qref[i]) - int(qg[i])));
+        }
+        for (int i = 0; i < M * (q_dim / 256); ++i) {
+            int32_t row = i / (q_dim / 256), grp = i % (q_dim / 256), s = 0;
+            for (int k = 0; k < 256; ++k) s += int32_t(qg[row * q_dim + grp * 256 + k]);
+            if (s != sg[i]) ++sum_bad;
+        }
+        if (max_diff > 1e-2f || max_qd > 2 || sum_bad > 0) {
+            std::fprintf(stderr, "[FAIL] GLOB d_start_pos ctx=%d: diff=%.4e qd=%d sum_bad=%d\n", ctx, max_diff, max_qd, sum_bad);
+            std::exit(1);
+        }
+        std::printf("[PASS] A3 GLOB-FQ4 d_start_pos parity (ctx=%4d, sp=64 vs 1): max_diff=%.3e qd=%d sum_bad=%d\n",
+                    ctx, max_diff, max_qd, sum_bad);
+    }
+    glob.release();
+
+    (void)qkvg;
+    HIP_CHECK(hipFree(d_q)); HIP_CHECK(hipFree(d_gate)); HIP_CHECK(hipFree(d_pos)); HIP_CHECK(hipFree(d_ws));
+    HIP_CHECK(hipFree(d_xq_ref)); HIP_CHECK(hipFree(d_xs_ref)); HIP_CHECK(hipFree(d_xsum_ref)); HIP_CHECK(hipFree(d_g_ref));
+    HIP_CHECK(hipFree(d_xq_g)); HIP_CHECK(hipFree(d_xs_g)); HIP_CHECK(hipFree(d_xsum_g)); HIP_CHECK(hipFree(d_g_g));
+}
+
 }  // namespace
 
 int main() {
@@ -1460,6 +1601,7 @@ int main() {
     test_d4_selector(rng, 4096, true, 20.0f, true);
     test_d4_selector(rng, kGlimmerVocabSize, false, 0.0f, false);
     test_negative_guards_and_b1_selector();
+    test_d_start_pos_graph_parity(rng);
 
     run_benchmarks();
     std::printf("\nALL TESTS PASSED!\n");

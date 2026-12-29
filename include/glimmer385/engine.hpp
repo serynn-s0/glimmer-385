@@ -88,6 +88,27 @@ struct GenerationStats {
     }
 };
 
+inline constexpr int kMaxGpuTopK = 256;
+
+struct TopKEntry {
+    int32_t id = 0;
+    float logit = 0.0f;
+};
+
+// GPU two-stage exact top-K extraction with fused output_multiplier + tanh softcap.
+// Deterministic tie-break: smaller token ID wins (matching CPU compute_target_probs).
+// chunk_ws must hold >= rows * n_chunks * top_k entries (where n_chunks = (rows == 1) ? 32 : 8).
+hipError_t extract_topk_softcap_rows(
+    const float* logits,
+    TopKEntry* out,
+    int rows,
+    int V,
+    int top_k,
+    float out_mul,
+    float softcap,
+    TopKEntry* chunk_ws,
+    hipStream_t stream = nullptr);
+
 // Full 52-layer Muse Glimmer 1.5 + 5-layer DFlash-2 runtime engine targeting gfx1151.
 // Holds non-owning views into already-loaded G385Model instances (so callers control
 // shared HSA pool vs mmap lifetime, and tests can supply compact synthetic models).
@@ -194,13 +215,23 @@ private:
     void linear_fq4_w4a16_f32(const FQ4TensorView& W,
                               const __hip_bfloat16* x,
                               float* y,
-                              int M);
+                              int M,
+                              float out_mul = 1.0f,
+                              float softcap = 0.0f);
+
+    const float* forward_target_internal(const int32_t* d_tokens,
+                                         int M,
+                                         int start_pos,
+                                         bool compute_all_logits,
+                                         bool apply_logit_softcap,
+                                         GenerationStats* stats);
 
     const float* run_target_forward_body(const int32_t* d_tokens,
                                          int M,
                                          int start_pos,
                                          const int32_t* d_start_pos,
                                          bool compute_all_logits,
+                                         bool apply_logit_softcap,
                                          int forced_swa_splits,
                                          int forced_glob_splits,
                                          GenerationStats* stats);
@@ -219,6 +250,12 @@ private:
                               std::vector<double>& probs_out,
                               std::vector<int32_t>& keep_idx_out);
 
+    void compute_target_probs_from_topk(const TopKEntry* topk,
+                                        int k,
+                                        const SamplingParams& sp,
+                                        std::vector<double>& probs_out,
+                                        std::vector<int32_t>& keep_idx_out);
+
     int32_t sample_from_probs(const std::vector<double>& probs,
                               const std::vector<int32_t>& keep_idx,
                               uint64_t& rng);
@@ -235,14 +272,17 @@ private:
     hipStream_t stream_ = nullptr;
     hipStream_t owned_stream_ = nullptr;
 
-    // Async hipGraph execution for steady-state M=df_block_size_ verify & draft
+    // Async hipGraph execution for steady-state M=df_block_size_ verify, M=1 decode, & draft
     hipGraphExec_t verify_graph_exec_ = nullptr;
+    hipGraphExec_t decode_m1_graph_exec_ = nullptr;
     hipGraphExec_t draft_graph_exec_ = nullptr;
     DecodeGraphState* d_graph_state_ = nullptr;
     DecodeGraphState* h_graph_state_[2] = {nullptr, nullptr};
     int graph_state_slot_ = 0;
     int verify_swa_splits_ = 0;
     int verify_glob_splits_ = 0;
+    int m1_swa_splits_ = 4;
+    int m1_glob_splits_ = 8;
     int df_attn_splits_ = 0;
 
     // Pre-allocated async event ring for zero-drain --profile timing
@@ -319,6 +359,9 @@ private:
     int32_t* d_xsum_ = nullptr;
     float* d_logits_ = nullptr;
     int32_t* d_argmax_ = nullptr;
+    float* d_ffn_amax_ = nullptr;
+    TopKEntry* d_topk_chunks_ = nullptr;
+    TopKEntry* d_topk_out_ = nullptr;
     void* d_attn_ws_ = nullptr;
     size_t attn_ws_bytes_ = 0;
     float* d_splitk_ws_ = nullptr;
@@ -353,6 +396,8 @@ private:
     // Pinned host scratch (hipHostMalloc) for zero-overhead H2D/D2H transfers
     int32_t* h_draft_ids_ = nullptr;
     int32_t* h_argmax_ = nullptr;
+    int32_t* h_m1_tok_ = nullptr;
+    TopKEntry* h_topk_out_ = nullptr;
     int32_t* h_blk_ = nullptr;
     int32_t* h_verify_ids_ = nullptr;
     int32_t* h_cand_ids_ = nullptr;

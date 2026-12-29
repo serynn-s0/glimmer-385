@@ -61,6 +61,8 @@ hipError_t gemm_fq4_w4a16_f32(
     int packed_row_stride_bytes = 0,
     int split_k = 0,
     float* splitk_workspace = nullptr,
-    size_t workspace_bytes = 0);
+    size_t workspace_bytes = 0,
+    float out_mul = 1.0f,
+    float softcap = 0.0f);
 
 }  // namespace glimmer385::gpu

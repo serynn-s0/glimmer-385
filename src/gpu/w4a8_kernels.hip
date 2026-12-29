@@ -177,6 +177,17 @@ __device__ __forceinline__ v4i unpack_u2_to_deint_v4i(uint2 p) {
     return b;
 }
 
+// Non-temporal 16B load for streaming weight matrices (> MALL size) so weight
+// reads do not thrash L2/MALL and evict reused activations/scales/offsets.
+__device__ __forceinline__ uint4 ld_u4_nt(const uint4* ptr) {
+    uint4 v;
+    v.x = __builtin_nontemporal_load(&ptr->x);
+    v.y = __builtin_nontemporal_load(&ptr->y);
+    v.z = __builtin_nontemporal_load(&ptr->z);
+    v.w = __builtin_nontemporal_load(&ptr->w);
+    return v;
+}
+
 // Warp-collaborative group quantization writeback (used by K1 and K2 global fallback).
 template <int GS, typename ReadFn>
 __device__ __forceinline__ void quant_write_groups(
@@ -367,6 +378,268 @@ hipError_t launch_rmsnorm_quant(
     }
     #undef LAUNCH_RMS
     return hipGetLastError();
+}
+
+// -----------------------------------------------------------------------------
+// Fused A4 + K1: Post-norm + residual add -> hidden_out (BF16)
+//                followed by Pre-norm + dynamic per-token INT8 quant.
+// NO __restrict__ on proj, residual, hidden_out so in-place hidden_out==residual
+// (or hidden_out==proj) is UB-free!
+//
+// Specialized K=6656, GS=256 path uses the exact blockDim=256 N_VEC=13 reduction
+// order of A4 (post_norm_residual_add_bf16_k6656_kernel) and K1's exact
+// strided sum_sq_pre / block_reduce order with 26.0 KiB float y_smem
+// (2 blocks/CU), guaranteeing bit-exact parity across ALL M with zero residual
+// R/W round-trip!
+// -----------------------------------------------------------------------------
+__global__ __launch_bounds__(256) void post_norm_res_rmsnorm_quant_k6656_gs256_kernel(
+    const __hip_bfloat16* proj,
+    const __hip_bfloat16* residual,
+    const __hip_bfloat16* __restrict__ w_post,
+    const __hip_bfloat16* __restrict__ w_pre,
+    __hip_bfloat16* hidden_out,
+    int8_t* __restrict__ x_q,
+    int8_t* __restrict__ x_even,
+    int8_t* __restrict__ x_odd,
+    __half* __restrict__ x_scale,
+    int32_t* __restrict__ x_sum,
+    float post_eps,
+    float pre_eps,
+    bool post_plus_one,
+    bool pre_plus_one) {
+    constexpr int K = 6656;
+    constexpr int N_VEC = 13;  // 256 * 13 * 2 = 6656
+    __shared__ float red_smem[8];
+    __shared__ float y_smem[K];  // 26.0 KiB LDS (2 blocks/CU), exact K1 parity
+
+    const size_t m = static_cast<size_t>(blockIdx.x);
+    const size_t row_off = m * static_cast<size_t>(K);
+    const int tid = threadIdx.x;
+
+    const __hip_bfloat162* rx2 = reinterpret_cast<const __hip_bfloat162*>(proj + row_off);
+    const __hip_bfloat162* rr2 = reinterpret_cast<const __hip_bfloat162*>(residual + row_off);
+    const __hip_bfloat162* rw_post2 = reinterpret_cast<const __hip_bfloat162*>(w_post);
+    const __hip_bfloat162* rw_pre2 = reinterpret_cast<const __hip_bfloat162*>(w_pre);
+    __hip_bfloat162* ro2 = reinterpret_cast<__hip_bfloat162*>(hidden_out + row_off);
+
+    // 1. Exact A4_k6656 post-norm RMS
+    __hip_bfloat162 xreg[N_VEC];
+    float sum_sq_post = 0.0f;
+    #pragma unroll
+    for (int it = 0; it < N_VEC; ++it) {
+        const __hip_bfloat162 v = rx2[tid + it * 256];
+        xreg[it] = v;
+        const float v0 = __bfloat162float(v.x);
+        const float v1 = __bfloat162float(v.y);
+        sum_sq_post += v0 * v0 + v1 * v1;
+    }
+    const float inv_post = rsqrtf(block_reduce_sum(sum_sq_post, red_smem) / static_cast<float>(K) + post_eps);
+
+    // 2. Residual add + exact BF16 round + store hidden_out + pre-norm sum_sq
+    //    (accumulate sum_sq_pre in K1's exact k = tid; k < K; k += 256 order).
+    #pragma unroll
+    for (int it = 0; it < N_VEC; ++it) {
+        const int j = tid + it * 256;
+        const __hip_bfloat162 r = rr2[j];
+        const __hip_bfloat162 w = rw_post2[j];
+        const float w0 = post_plus_one
+            ? __bfloat162float(__float2bfloat16(__bfloat162float(w.x) + 1.0f))
+            : __bfloat162float(w.x);
+        const float w1 = post_plus_one
+            ? __bfloat162float(__float2bfloat16(__bfloat162float(w.y) + 1.0f))
+            : __bfloat162float(w.y);
+        const float o0 = __bfloat162float(r.x) + __bfloat162float(xreg[it].x) * inv_post * w0;
+        const float o1 = __bfloat162float(r.y) + __bfloat162float(xreg[it].y) * inv_post * w1;
+        const __hip_bfloat16 h0 = __float2bfloat16(o0);
+        const __hip_bfloat16 h1 = __float2bfloat16(o1);
+        ro2[j] = __halves2bfloat162(h0, h1);
+        y_smem[j * 2] = __bfloat162float(h0);
+        y_smem[j * 2 + 1] = __bfloat162float(h1);
+    }
+    __syncthreads();
+    float sum_sq_pre = 0.0f;
+    for (int k = tid; k < K; k += 256) {
+        const float hf = y_smem[k];
+        sum_sq_pre = fmaf(hf, hf, sum_sq_pre);
+    }
+    const float inv_pre = rsqrtf(block_reduce_sum(sum_sq_pre, red_smem) / static_cast<float>(K) + pre_eps);
+
+    // 3. Pre-norm scale + amax
+    float amax = 0.0f;
+    #pragma unroll
+    for (int it = 0; it < N_VEC; ++it) {
+        const int j = tid + it * 256;
+        const __hip_bfloat162 w = rw_pre2[j];
+        const float w0 = pre_plus_one
+            ? __bfloat162float(__float2bfloat16(__bfloat162float(w.x) + 1.0f))
+            : __bfloat162float(w.x);
+        const float w1 = pre_plus_one
+            ? __bfloat162float(__float2bfloat16(__bfloat162float(w.y) + 1.0f))
+            : __bfloat162float(w.y);
+        const float y0 = y_smem[j * 2] * inv_pre * w0;
+        const float y1 = y_smem[j * 2 + 1] * inv_pre * w1;
+        y_smem[j * 2] = y0;
+        y_smem[j * 2 + 1] = y1;
+        amax = fmaxf(amax, fmaxf(fabsf(y0), fabsf(y1)));
+    }
+    amax = block_reduce_max(amax, red_smem);
+
+    const __half s_h = __float2half_rn(fmaxf(amax / 127.0f, kActScaleMin));
+    if (tid == 0) {
+        x_scale[m] = s_h;
+    }
+    const float scale_f = __half2float(s_h);
+
+    int8_t* x_q_row = (x_q != nullptr) ? (x_q + row_off) : nullptr;
+    int8_t* x_even_row = (x_even != nullptr) ? (x_even + m * static_cast<size_t>(K / 2)) : nullptr;
+    int8_t* x_odd_row = (x_odd != nullptr) ? (x_odd + m * static_cast<size_t>(K / 2)) : nullptr;
+    int32_t* x_sum_row = x_sum + m * static_cast<size_t>(K / 256);
+
+    quant_write_groups<256>(
+        [&](int k) { return y_smem[k]; },
+        x_q_row, x_even_row, x_odd_row, x_sum_row, K, scale_f);
+}
+
+template <int GS, bool USE_SMEM>
+__global__ __launch_bounds__(256) void post_norm_res_rmsnorm_quant_kernel(
+    const __hip_bfloat16* proj,
+    const __hip_bfloat16* residual,
+    const __hip_bfloat16* __restrict__ w_post,
+    const __hip_bfloat16* __restrict__ w_pre,  // nullable
+    __hip_bfloat16* hidden_out,
+    int8_t* __restrict__ x_q,
+    int8_t* __restrict__ x_even,
+    int8_t* __restrict__ x_odd,
+    __half* __restrict__ x_scale,
+    int32_t* __restrict__ x_sum,
+    int H,
+    float post_eps,
+    float pre_eps,
+    bool post_plus_one,
+    bool pre_plus_one) {
+    __shared__ float red_smem[8];
+    extern __shared__ float y_smem[];
+
+    const size_t m = static_cast<size_t>(blockIdx.x);
+    const size_t row_off = m * static_cast<size_t>(H);
+    const __hip_bfloat16* p_row = proj + row_off;
+    const __hip_bfloat16* r_row = residual + row_off;
+    __hip_bfloat16* h_row = hidden_out + row_off;
+
+    // 1. Post-norm RMS
+    float sum_sq_post = 0.0f;
+    for (int k = threadIdx.x; k < H; k += blockDim.x) {
+        const float pv = __bfloat162float(p_row[k]);
+        sum_sq_post += pv * pv;
+        if constexpr (USE_SMEM) {
+            y_smem[k] = pv;
+        }
+    }
+    sum_sq_post = block_reduce_sum(sum_sq_post, red_smem);
+    const float inv_post = rsqrtf(sum_sq_post / static_cast<float>(H) + post_eps);
+
+    // 2. Residual add + exact BF16 round + store hidden_out + pre-norm RMS
+    float sum_sq_pre = 0.0f;
+    for (int k = threadIdx.x; k < H; k += blockDim.x) {
+        const float pv = USE_SMEM ? y_smem[k] : __bfloat162float(p_row[k]);
+        const float rv = __bfloat162float(r_row[k]);
+        const float wpf = __bfloat162float(w_post[k]);
+        const float gw_post = post_plus_one ? __bfloat162float(__float2bfloat16(wpf + 1.0f)) : wpf;
+        const __hip_bfloat16 h_b = __float2bfloat16(rv + (pv * inv_post * gw_post));
+        h_row[k] = h_b;
+        const float hf = __bfloat162float(h_b);
+        if constexpr (USE_SMEM) {
+            y_smem[k] = hf;
+        }
+        sum_sq_pre = fmaf(hf, hf, sum_sq_pre);
+    }
+    sum_sq_pre = block_reduce_sum(sum_sq_pre, red_smem);
+    const float inv_pre = rsqrtf(sum_sq_pre / static_cast<float>(H) + pre_eps);
+
+    // 3. Pre-norm scale + amax
+    float amax = 0.0f;
+    for (int k = threadIdx.x; k < H; k += blockDim.x) {
+        const float hf = USE_SMEM ? y_smem[k] : __bfloat162float(h_row[k]);
+        float w_eff = 1.0f;
+        if (w_pre != nullptr) {
+            const float wf = __bfloat162float(w_pre[k]);
+            w_eff = pre_plus_one ? __bfloat162float(__float2bfloat16(wf + 1.0f)) : wf;
+        }
+        const float yv = hf * inv_pre * w_eff;
+        if constexpr (USE_SMEM) {
+            y_smem[k] = yv;
+        }
+        amax = fmaxf(amax, fabsf(yv));
+    }
+    amax = block_reduce_max(amax, red_smem);
+
+    const __half s_h = __float2half_rn(fmaxf(amax / 127.0f, kActScaleMin));
+    if (threadIdx.x == 0) {
+        x_scale[m] = s_h;
+    }
+    const float scale_f = __half2float(s_h);
+
+    int8_t* x_q_row = (x_q != nullptr) ? (x_q + row_off) : nullptr;
+    int8_t* x_even_row = (x_even != nullptr) ? (x_even + m * static_cast<size_t>(H / 2)) : nullptr;
+    int8_t* x_odd_row = (x_odd != nullptr) ? (x_odd + m * static_cast<size_t>(H / 2)) : nullptr;
+    int32_t* x_sum_row = x_sum + m * static_cast<size_t>(H / GS);
+
+    if constexpr (USE_SMEM) {
+        quant_write_groups<GS>(
+            [&](int k) { return y_smem[k]; },
+            x_q_row, x_even_row, x_odd_row, x_sum_row, H, scale_f);
+    } else {
+        quant_write_groups<GS>(
+            [&](int k) {
+                float w_eff = 1.0f;
+                if (w_pre != nullptr) {
+                    const float wf = __bfloat162float(w_pre[k]);
+                    w_eff = pre_plus_one ? __bfloat162float(__float2bfloat16(wf + 1.0f)) : wf;
+                }
+                return __bfloat162float(h_row[k]) * inv_pre * w_eff;
+            },
+            x_q_row, x_even_row, x_odd_row, x_sum_row, H, scale_f);
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Single-pass dynamic symmetric INT8 quant from BF16 + precomputed row_amax[M].
+// Resets row_amax[m] = 0.0f after reading so caller avoids hipMemset between calls.
+// -----------------------------------------------------------------------------
+template <int GS>
+__global__ __launch_bounds__(512) void quant_i8_from_bf16_amax_kernel(
+    const __hip_bfloat16* __restrict__ x,
+    float* __restrict__ row_amax,
+    int8_t* __restrict__ x_q,
+    int8_t* __restrict__ x_even,
+    int8_t* __restrict__ x_odd,
+    __half* __restrict__ x_scale,
+    int32_t* __restrict__ x_sum,
+    int K) {
+    const size_t m = static_cast<size_t>(blockIdx.x);
+    const size_t row_off = m * static_cast<size_t>(K);
+    const __hip_bfloat16* x_row = x + row_off;
+
+    const float amax = row_amax[m];
+    const __half s_h = __float2half_rn(fmaxf(amax / 127.0f, kActScaleMin));
+    if (threadIdx.x == 0) {
+        x_scale[m] = s_h;
+    }
+    const float scale_f = __half2float(s_h);
+
+    int8_t* x_q_row = (x_q != nullptr) ? (x_q + row_off) : nullptr;
+    int8_t* x_even_row = (x_even != nullptr) ? (x_even + m * static_cast<size_t>(K / 2)) : nullptr;
+    int8_t* x_odd_row = (x_odd != nullptr) ? (x_odd + m * static_cast<size_t>(K / 2)) : nullptr;
+    int32_t* x_sum_row = x_sum + m * static_cast<size_t>(K / GS);
+
+    quant_write_groups<GS>(
+        [&](int k) { return __bfloat162float(x_row[k]); },
+        x_q_row, x_even_row, x_odd_row, x_sum_row, K, scale_f);
+
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        row_amax[m] = 0.0f;
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -729,8 +1002,8 @@ hipError_t launch_gemv_fq4(
 //     boundaries, writes unscaled FP32 partial[split_idx, M, N]. Followed by
 //     deterministic splitk_reduce_scale_kernel summing s = 0..split_k-1.
 // -----------------------------------------------------------------------------
-template <int BN, int GS, bool CHECK_BOUNDS, bool SPLIT_K_MODE, typename OutT>
-__global__ __launch_bounds__(BN * 2, 2) void gemm_fq4_w4a8_m16_kernel(
+template <int BN, int GS, bool CHECK_BOUNDS, bool SPLIT_K_MODE, int BUFS, int MIN_BLKS, typename OutT>
+__global__ __launch_bounds__(BN * 2, MIN_BLKS) void gemm_fq4_w4a8_m16_kernel(
     const uint8_t* __restrict__ W_packed,   // [N, K/2]
     const __half* __restrict__ W_scale,     // [N, K/GS]
     const __half* __restrict__ W_offset,    // [N, K/GS]
@@ -746,15 +1019,16 @@ __global__ __launch_bounds__(BN * 2, 2) void gemm_fq4_w4a8_m16_kernel(
     int split_k) {
     constexpr int THREADS = BN * 2;       // 128 (BN=64) or 64 (BN=32)
     constexpr int BK = 256;
-    constexpr int STRIDE_A = BK + 16;     // 272 B (4-byte bank pad)
     constexpr int K_TILE_BYTES = BK / 2;  // 128 B
     constexpr int A_TOTAL_VEC = 16 * (BK / 16);
     constexpr int B_TOTAL_VEC = BN * (K_TILE_BYTES / 16);
     constexpr int A_ITERS = A_TOTAL_VEC / THREADS;  // 2 (BN=64) or 4 (BN=32)
     constexpr int B_ITERS = B_TOTAL_VEC / THREADS;  // 4 (BN=64) or 4 (BN=32)
 
-    __shared__ alignas(16) int8_t As[2][16][STRIDE_A];
-    __shared__ alignas(16) uint8_t Bs_p[2][BN * K_TILE_BYTES];
+    // Zero-padding XOR-swizzled As[BUFS][16][256] + packed Bs_p[BUFS][BN * 128].
+    // BUFS=1 for BN=32 drops LDS from 16.5 KiB -> 8.0 KiB (up to 6-8 blocks/CU!).
+    __shared__ alignas(16) int8_t As[BUFS][16][BK];
+    __shared__ alignas(16) uint8_t Bs_p[BUFS][BN * K_TILE_BYTES];
 
     const int block_n = static_cast<int>(blockIdx.x) * BN;
     const int tid = threadIdx.x;
@@ -796,7 +1070,8 @@ __global__ __launch_bounds__(BN * 2, 2) void gemm_fq4_w4a8_m16_kernel(
     const int b_col16 = tid & 7;
     const int b_row_step = THREADS >> 3;
     const int a_r = tid >> 4;
-    const int a_c = (tid & 15) << 4;
+    const int a_c16 = tid & 15;
+    const int a_c = a_c16 << 4;
     const int a_row_step = THREADS >> 4;
     const int K_half = K / 2;
 
@@ -823,10 +1098,10 @@ __global__ __launch_bounds__(BN * 2, 2) void gemm_fq4_w4a8_m16_kernel(
             const int col_b = kt * K_TILE_BYTES + b_col16 * 16;
             if constexpr (CHECK_BOUNDS) {
                 b_buf[it] = (row < N && col_b < K_half)
-                                ? *reinterpret_cast<const uint4*>(&W_packed[static_cast<size_t>(row) * static_cast<size_t>(w_row_stride_bytes) + col_b])
+                                ? ld_u4_nt(reinterpret_cast<const uint4*>(&W_packed[static_cast<size_t>(row) * static_cast<size_t>(w_row_stride_bytes) + col_b]))
                                 : make_uint4(0u, 0u, 0u, 0u);
             } else {
-                b_buf[it] = *reinterpret_cast<const uint4*>(&W_packed[static_cast<size_t>(row) * static_cast<size_t>(w_row_stride_bytes) + col_b]);
+                b_buf[it] = ld_u4_nt(reinterpret_cast<const uint4*>(&W_packed[static_cast<size_t>(row) * static_cast<size_t>(w_row_stride_bytes) + col_b]));
             }
         }
     };
@@ -834,7 +1109,9 @@ __global__ __launch_bounds__(BN * 2, 2) void gemm_fq4_w4a8_m16_kernel(
     auto commit_tile = [&](int buf) {
         #pragma unroll
         for (int it = 0; it < A_ITERS; ++it) {
-            *reinterpret_cast<uint4*>(&As[buf][a_r + it * a_row_step][a_c]) = deinterleave_i8x16(a_buf[it]);
+            const int r = a_r + it * a_row_step;
+            *reinterpret_cast<uint4*>(&As[buf][r][as_swz_col_bytes<BK>(r, a_c16)]) =
+                deinterleave_i8x16(a_buf[it]);
         }
         #pragma unroll
         for (int it = 0; it < B_ITERS; ++it) {
@@ -846,20 +1123,36 @@ __global__ __launch_bounds__(BN * 2, 2) void gemm_fq4_w4a8_m16_kernel(
     const size_t sc_base = static_cast<size_t>(out_n) * static_cast<size_t>(n_groups);
 
     prefetch_tile(kt_start);
+    __half sc_pref = __float2half(0.0f);
+    __half off_pref = __float2half(0.0f);
+    if constexpr (GS == 256) {
+        if (valid_n) {
+            sc_pref = W_scale[sc_base + kt_start];
+            off_pref = W_offset[sc_base + kt_start];
+        }
+    }
     commit_tile(0);
     __syncthreads();
 
     for (int kt = kt_start; kt < kt_end; ++kt) {
-        const int cur = (kt - kt_start) & 1;
-        const int nxt = cur ^ 1;
+        const int cur = (BUFS == 2) ? ((kt - kt_start) & 1) : 0;
+        const int nxt = (BUFS == 2) ? (cur ^ 1) : 0;
         const bool has_next = (kt + 1 < kt_end);
+        __half sc_cur = sc_pref;
+        __half off_cur = off_pref;
         if (has_next) {
             prefetch_tile(kt + 1);
+            if constexpr (GS == 256) {
+                if (valid_n) {
+                    sc_pref = W_scale[sc_base + kt + 1];
+                    off_pref = W_offset[sc_base + kt + 1];
+                }
+            }
         }
 
         if constexpr (GS == 256) {
             v8i acc_i32 = {0};
-            v4i a_cur = *reinterpret_cast<const v4i*>(&As[cur][mn][0]);
+            v4i a_cur = *reinterpret_cast<const v4i*>(&As[cur][mn][as_swz_col_bytes<BK>(mn, 0)]);
             uint2 bp_cur = load_bs_packed_u2<BK>(Bs_p[cur], wave_id * 16 + mn, 0);
             #pragma unroll 1
             for (int kk = 0; kk < BK; kk += 16) {
@@ -867,7 +1160,7 @@ __global__ __launch_bounds__(BN * 2, 2) void gemm_fq4_w4a8_m16_kernel(
                 v4i a_nxt = {0};
                 uint2 bp_nxt = {0u, 0u};
                 if (kk + 16 < BK) {
-                    a_nxt = *reinterpret_cast<const v4i*>(&As[cur][mn][kk + 16]);
+                    a_nxt = *reinterpret_cast<const v4i*>(&As[cur][mn][as_swz_col_bytes<BK>(mn, (kk + 16) >> 4)]);
                     bp_nxt = load_bs_packed_u2<BK>(Bs_p[cur], wave_id * 16 + mn, kk + 16);
                 }
                 acc_i32 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
@@ -876,8 +1169,8 @@ __global__ __launch_bounds__(BN * 2, 2) void gemm_fq4_w4a8_m16_kernel(
                 bp_cur = bp_nxt;
             }
             if (valid_n) {
-                const float sc = __half2float(W_scale[sc_base + kt]);
-                const float off = __half2float(W_offset[sc_base + kt]);
+                const float sc = __half2float(sc_cur);
+                const float off = __half2float(off_cur);
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
                     const int m = i * 2 + half;
@@ -900,7 +1193,7 @@ __global__ __launch_bounds__(BN * 2, 2) void gemm_fq4_w4a8_m16_kernel(
                 #pragma unroll 1
                 for (int t = 0; t < TILES_PER_GRP; ++t) {
                     const int kk = sub_g * GS + t * 16;
-                    const v4i a_frag = *reinterpret_cast<const v4i*>(&As[cur][mn][kk]);
+                    const v4i a_frag = *reinterpret_cast<const v4i*>(&As[cur][mn][as_swz_col_bytes<BK>(mn, kk >> 4)]);
                     const uint2 bp = load_bs_packed_u2<BK>(Bs_p[cur], wave_id * 16 + mn, kk);
                     const v4i b_frag = unpack_u2_to_deint_v4i(bp);
                     acc_i32 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
@@ -923,6 +1216,9 @@ __global__ __launch_bounds__(BN * 2, 2) void gemm_fq4_w4a8_m16_kernel(
         }
 
         if (has_next) {
+            if constexpr (BUFS == 1) {
+                __syncthreads();
+            }
             commit_tile(nxt);
             __syncthreads();
         }
@@ -941,6 +1237,200 @@ __global__ __launch_bounds__(BN * 2, 2) void gemm_fq4_w4a8_m16_kernel(
                     y_out[static_cast<size_t>(m) * static_cast<size_t>(N) + static_cast<size_t>(out_n)] =
                         from_f32<OutT>(acc_f[i] * xsc);
                 }
+            }
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Fused K4 M<=16 gate_proj + up_proj + SwiGLU (silu(gate)*up in FP32) -> BF16.
+// Reads x_q ONCE per BK=256 tile for both W_gate and W_up, halves BF16 output
+// writes, streams weights via ld_u4_nt, prefetches W_scale/W_offset, and
+// optionally tracks per-row absmax of the BF16-rounded output into row_amax[M].
+// -----------------------------------------------------------------------------
+template <int BN, bool CHECK_BOUNDS>
+__global__ __launch_bounds__(BN * 2, 1) void gemm_fq4_w4a8_m16_gate_up_swiglu_kernel(
+    const uint8_t* __restrict__ Wg_packed,
+    const __half* __restrict__ Wg_scale,
+    const __half* __restrict__ Wg_offset,
+    const uint8_t* __restrict__ Wu_packed,
+    const __half* __restrict__ Wu_scale,
+    const __half* __restrict__ Wu_offset,
+    const int8_t* __restrict__ x_q,
+    const __half* __restrict__ x_scale,
+    const int32_t* __restrict__ x_sum,
+    __hip_bfloat16* __restrict__ d_swiglu,
+    float* __restrict__ row_amax,  // nullable; must be 0.0f on entry
+    int M,
+    int N,
+    int K,
+    int wg_row_stride_bytes,
+    int wu_row_stride_bytes,
+    int n_groups) {
+    constexpr int THREADS = BN * 2;
+    constexpr int BK = 256;
+    constexpr int K_TILE_BYTES = BK / 2;
+    constexpr int A_TOTAL_VEC = 16 * (BK / 16);
+    constexpr int B_TOTAL_VEC = BN * (K_TILE_BYTES / 16);
+    constexpr int A_ITERS = A_TOTAL_VEC / THREADS;
+    constexpr int B_ITERS = B_TOTAL_VEC / THREADS;
+
+    __shared__ alignas(16) int8_t As[2][16][BK];
+    __shared__ alignas(16) uint8_t Bs_g[2][BN * K_TILE_BYTES];
+    __shared__ alignas(16) uint8_t Bs_u[2][BN * K_TILE_BYTES];
+
+    const int block_n = static_cast<int>(blockIdx.x) * BN;
+    const int tid = threadIdx.x;
+    const int wave_id = tid >> 5;
+    const int lane = tid & 31;
+    const int mn = lane & 15;
+    const int half = lane >> 4;
+
+    const int out_n = block_n + wave_id * 16 + mn;
+    const bool valid_n = !CHECK_BOUNDS || (out_n < N);
+    const int num_k = K >> 8;
+
+    const int b_r = tid >> 3;
+    const int b_col16 = tid & 7;
+    const int b_row_step = THREADS >> 3;
+    const int a_r = tid >> 4;
+    const int a_c16 = tid & 15;
+    const int a_c = a_c16 << 4;
+    const int a_row_step = THREADS >> 4;
+
+    uint4 a_buf[A_ITERS];
+    uint4 bg_buf[B_ITERS];
+    uint4 bu_buf[B_ITERS];
+
+    auto prefetch_tile = [&](int kt) {
+        #pragma unroll
+        for (int it = 0; it < A_ITERS; ++it) {
+            const int row = a_r + it * a_row_step;
+            const int col = kt * BK + a_c;
+            if constexpr (CHECK_BOUNDS) {
+                a_buf[it] = (row < M && col < K)
+                                ? *reinterpret_cast<const uint4*>(&x_q[static_cast<size_t>(row) * static_cast<size_t>(K) + col])
+                                : make_uint4(0u, 0u, 0u, 0u);
+            } else {
+                a_buf[it] = *reinterpret_cast<const uint4*>(&x_q[static_cast<size_t>(row) * static_cast<size_t>(K) + col]);
+            }
+        }
+        #pragma unroll
+        for (int it = 0; it < B_ITERS; ++it) {
+            const int row = block_n + b_r + it * b_row_step;
+            const int col_b = kt * K_TILE_BYTES + b_col16 * 16;
+            if constexpr (CHECK_BOUNDS) {
+                bg_buf[it] = (row < N)
+                                 ? ld_u4_nt(reinterpret_cast<const uint4*>(&Wg_packed[static_cast<size_t>(row) * static_cast<size_t>(wg_row_stride_bytes) + col_b]))
+                                 : make_uint4(0u, 0u, 0u, 0u);
+                bu_buf[it] = (row < N)
+                                 ? ld_u4_nt(reinterpret_cast<const uint4*>(&Wu_packed[static_cast<size_t>(row) * static_cast<size_t>(wu_row_stride_bytes) + col_b]))
+                                 : make_uint4(0u, 0u, 0u, 0u);
+            } else {
+                bg_buf[it] = ld_u4_nt(reinterpret_cast<const uint4*>(&Wg_packed[static_cast<size_t>(row) * static_cast<size_t>(wg_row_stride_bytes) + col_b]));
+                bu_buf[it] = ld_u4_nt(reinterpret_cast<const uint4*>(&Wu_packed[static_cast<size_t>(row) * static_cast<size_t>(wu_row_stride_bytes) + col_b]));
+            }
+        }
+    };
+
+    auto commit_tile = [&](int buf) {
+        #pragma unroll
+        for (int it = 0; it < A_ITERS; ++it) {
+            const int r = a_r + it * a_row_step;
+            *reinterpret_cast<uint4*>(&As[buf][r][as_swz_col_bytes<BK>(r, a_c16)]) =
+                deinterleave_i8x16(a_buf[it]);
+        }
+        #pragma unroll
+        for (int it = 0; it < B_ITERS; ++it) {
+            const int rl = b_r + it * b_row_step;
+            store_bs_packed_u4<BK>(Bs_g[buf], rl, b_col16, bg_buf[it]);
+            store_bs_packed_u4<BK>(Bs_u[buf], rl, b_col16, bu_buf[it]);
+        }
+    };
+
+    float g_acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float u_acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    const size_t sc_base = static_cast<size_t>(out_n) * static_cast<size_t>(n_groups);
+
+    prefetch_tile(0);
+    __half scg_p = __float2half(0.0f), offg_p = __float2half(0.0f);
+    __half scu_p = __float2half(0.0f), offu_p = __float2half(0.0f);
+    if (valid_n) {
+        scg_p = Wg_scale[sc_base];
+        offg_p = Wg_offset[sc_base];
+        scu_p = Wu_scale[sc_base];
+        offu_p = Wu_offset[sc_base];
+    }
+    commit_tile(0);
+    __syncthreads();
+
+    for (int kt = 0; kt < num_k; ++kt) {
+        const int cur = kt & 1;
+        const int nxt = cur ^ 1;
+        const bool has_next = (kt + 1 < num_k);
+        const __half scg_c = scg_p, offg_c = offg_p;
+        const __half scu_c = scu_p, offu_c = offu_p;
+        if (has_next) {
+            prefetch_tile(kt + 1);
+            if (valid_n) {
+                scg_p = Wg_scale[sc_base + kt + 1];
+                offg_p = Wg_offset[sc_base + kt + 1];
+                scu_p = Wu_scale[sc_base + kt + 1];
+                offu_p = Wu_offset[sc_base + kt + 1];
+            }
+        }
+
+        v8i gi = {0};
+        v8i ui = {0};
+        #pragma unroll 1
+        for (int kk = 0; kk < BK; kk += 16) {
+            const v4i a_f = *reinterpret_cast<const v4i*>(&As[cur][mn][as_swz_col_bytes<BK>(mn, kk >> 4)]);
+            const v4i bg = unpack_u2_to_deint_v4i(load_bs_packed_u2<BK>(Bs_g[cur], wave_id * 16 + mn, kk));
+            const v4i bu = unpack_u2_to_deint_v4i(load_bs_packed_u2<BK>(Bs_u[cur], wave_id * 16 + mn, kk));
+            gi = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a_f, false, bg, gi, false);
+            ui = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a_f, false, bu, ui, false);
+        }
+
+        if (valid_n) {
+            const float scg = __half2float(scg_c), offg = __half2float(offg_c);
+            const float scu = __half2float(scu_c), offu = __half2float(offu_c);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int m = i * 2 + half;
+                const float xs = (!CHECK_BOUNDS || m < M)
+                                     ? static_cast<float>(x_sum[static_cast<size_t>(m) * static_cast<size_t>(n_groups) + kt])
+                                     : 0.0f;
+                g_acc[i] = fmaf(fmaf(offg, xs, static_cast<float>(gi[i])), scg, g_acc[i]);
+                u_acc[i] = fmaf(fmaf(offu, xs, static_cast<float>(ui[i])), scu, u_acc[i]);
+            }
+        }
+
+        if (has_next) {
+            commit_tile(nxt);
+            __syncthreads();
+        }
+    }
+
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int m = i * 2 + half;
+        float av = 0.0f;
+        if (valid_n && (!CHECK_BOUNDS || m < M)) {
+            const float xsc = __half2float(x_scale[m]);
+            const float gv = g_acc[i] * xsc;
+            const float uv = u_acc[i] * xsc;
+            const float sv = (gv / (1.0f + expf(-gv))) * uv;
+            const __hip_bfloat16 sv_b = __float2bfloat16(sv);
+            d_swiglu[static_cast<size_t>(m) * static_cast<size_t>(N) + static_cast<size_t>(out_n)] = sv_b;
+            av = fabsf(__bfloat162float(sv_b));
+        }
+        if (row_amax != nullptr) {
+            #pragma unroll
+            for (int off = 8; off > 0; off >>= 1) {
+                av = fmaxf(av, __shfl_xor(av, off, 16));
+            }
+            if (mn == 0 && (!CHECK_BOUNDS || m < M) && av > 0.0f) {
+                atomicMax(reinterpret_cast<unsigned int*>(&row_amax[m]), __float_as_uint(av));
             }
         }
     }
@@ -989,12 +1479,15 @@ hipError_t launch_gemm_m16_bn(
     const dim3 block(static_cast<unsigned>(BN * 2));
     const bool aligned = (M == 16) && ((N & (BN - 1)) == 0) && ((K & 255) == 0);
 
+    constexpr int BUFS_VAL = (BN == 32) ? 1 : 2;
+    constexpr int MIN_BLKS_VAL = (BN == 32) ? 6 : 2;
+
     #define LAUNCH_M16(GS_VAL)                                                                    \
         if (aligned) {                                                                            \
-            gemm_fq4_w4a8_m16_kernel<BN, GS_VAL, false, false, OutT><<<grid, block, 0, stream>>>( \
+            gemm_fq4_w4a8_m16_kernel<BN, GS_VAL, false, false, BUFS_VAL, MIN_BLKS_VAL, OutT><<<grid, block, 0, stream>>>( \
                 W_packed, W_scale, W_offset, x_q, x_scale, x_sum, y, M, N, K, w_row_stride_bytes, n_groups, 1); \
         } else {                                                                                  \
-            gemm_fq4_w4a8_m16_kernel<BN, GS_VAL, true, false, OutT><<<grid, block, 0, stream>>>(  \
+            gemm_fq4_w4a8_m16_kernel<BN, GS_VAL, true, false, BUFS_VAL, MIN_BLKS_VAL, OutT><<<grid, block, 0, stream>>>(  \
                 W_packed, W_scale, W_offset, x_q, x_scale, x_sum, y, M, N, K, w_row_stride_bytes, n_groups, 1); \
         }
 
@@ -1031,8 +1524,9 @@ hipError_t launch_gemm_m16(
         return hipErrorInvalidValue;
     }
 
-    // Wire BN=32 for tiny N (e.g., k/v_proj N=256 -> 8 blocks vs 4) and BN=64 otherwise.
-    if (N <= 512) {
+    // Wire BN=32 (BUFS=1, 6 blocks/CU, NT_B) for tiny N (k/v_proj) and wave-tail
+    // shapes (o_proj 6656x4096, down_proj 6656x19968); BN=64 (BUFS=2, NT_B) otherwise.
+    if (N <= 512 || (N == 6656 && (K == 4096 || K == 19968))) {
         return launch_gemm_m16_bn<32, OutT>(
             W_packed, W_scale, W_offset, x_q, x_scale, x_sum, y, M, N, K, stride_bytes, group_size, stream);
     }
@@ -1088,15 +1582,17 @@ hipError_t launch_gemm_m16_splitk(
 
     #define LAUNCH_M16_SK(BN_VAL, GS_VAL)                                                         \
         do {                                                                                      \
+            constexpr int BUFS_VAL = ((BN_VAL) == 32) ? 1 : 2;                                    \
+            constexpr int MIN_BLKS_VAL = ((BN_VAL) == 32) ? 6 : 2;                                \
             const dim3 grid(static_cast<unsigned>((N + BN_VAL - 1) / BN_VAL),                     \
                             static_cast<unsigned>(split_k));                                      \
             const bool aligned = (M == 16) && ((N & (BN_VAL - 1)) == 0) && ((K & 255) == 0);      \
             if (aligned) {                                                                        \
-                gemm_fq4_w4a8_m16_kernel<BN_VAL, GS_VAL, false, true, float><<<grid, block, 0, stream>>>( \
+                gemm_fq4_w4a8_m16_kernel<BN_VAL, GS_VAL, false, true, BUFS_VAL, MIN_BLKS_VAL, float><<<grid, block, 0, stream>>>( \
                     W_packed, W_scale, W_offset, x_q, x_scale, x_sum, splitk_workspace,           \
                     M, N, K, stride_bytes, n_groups, split_k);                                    \
             } else {                                                                              \
-                gemm_fq4_w4a8_m16_kernel<BN_VAL, GS_VAL, true, true, float><<<grid, block, 0, stream>>>(  \
+                gemm_fq4_w4a8_m16_kernel<BN_VAL, GS_VAL, true, true, BUFS_VAL, MIN_BLKS_VAL, float><<<grid, block, 0, stream>>>(  \
                     W_packed, W_scale, W_offset, x_q, x_scale, x_sum, splitk_workspace,           \
                     M, N, K, stride_bytes, n_groups, split_k);                                    \
             }                                                                                     \
@@ -1608,6 +2104,148 @@ hipError_t rmsnorm_quant_i8_f32(
     bool plus_one) {
     return launch_rmsnorm_quant<float>(
         x, weight, x_q, x_even, x_odd, x_scale, x_sum, M, K, group_size, eps, stream, plus_one);
+}
+
+hipError_t post_norm_residual_add_rmsnorm_quant_i8_bf16(
+    const __hip_bfloat16* proj,
+    const __hip_bfloat16* residual,
+    const __hip_bfloat16* w_post,
+    const __hip_bfloat16* w_pre,
+    __hip_bfloat16* hidden_out,
+    int8_t* x_q,
+    int8_t* x_even,
+    int8_t* x_odd,
+    __half* x_scale,
+    int32_t* x_sum,
+    int M,
+    int H,
+    int group_size,
+    float post_eps,
+    float pre_eps,
+    bool post_plus_one,
+    bool pre_plus_one,
+    hipStream_t stream) {
+    if (!proj || !residual || !w_post || !hidden_out || !x_scale || !x_sum) {
+        return hipErrorInvalidValue;
+    }
+    if (group_size != 256 && group_size != 64 && group_size != 32) return hipErrorInvalidValue;
+    if (M <= 0 || H <= 0 || (H % group_size) != 0) return hipErrorInvalidValue;
+
+    const dim3 grid(static_cast<unsigned>(M));
+    const uintptr_t align_mask = reinterpret_cast<uintptr_t>(proj) |
+                                 reinterpret_cast<uintptr_t>(residual) |
+                                 reinterpret_cast<uintptr_t>(w_post) |
+                                 reinterpret_cast<uintptr_t>(w_pre) |
+                                 reinterpret_cast<uintptr_t>(hidden_out);
+    if (H == 6656 && group_size == 256 && w_pre != nullptr && (align_mask & 3u) == 0u) {
+        post_norm_res_rmsnorm_quant_k6656_gs256_kernel<<<grid, 256, 0, stream>>>(
+            proj, residual, w_post, w_pre, hidden_out, x_q, x_even, x_odd, x_scale, x_sum,
+            post_eps, pre_eps, post_plus_one, pre_plus_one);
+        return hipGetLastError();
+    }
+
+    const dim3 block(256);
+    const bool use_smem = (H <= 8192);
+    const size_t dyn_smem = use_smem ? static_cast<size_t>(H) * sizeof(float) : 0u;
+
+    #define LAUNCH_FUSED_A4K1(GS_VAL)                                                             \
+        if (use_smem) {                                                                           \
+            post_norm_res_rmsnorm_quant_kernel<GS_VAL, true><<<grid, block, dyn_smem, stream>>>(  \
+                proj, residual, w_post, w_pre, hidden_out, x_q, x_even, x_odd, x_scale, x_sum,    \
+                H, post_eps, pre_eps, post_plus_one, pre_plus_one);                               \
+        } else {                                                                                  \
+            post_norm_res_rmsnorm_quant_kernel<GS_VAL, false><<<grid, block, 0, stream>>>(        \
+                proj, residual, w_post, w_pre, hidden_out, x_q, x_even, x_odd, x_scale, x_sum,    \
+                H, post_eps, pre_eps, post_plus_one, pre_plus_one);                               \
+        }
+
+    if (group_size == 256) {
+        LAUNCH_FUSED_A4K1(256);
+    } else if (group_size == 64) {
+        LAUNCH_FUSED_A4K1(64);
+    } else {
+        LAUNCH_FUSED_A4K1(32);
+    }
+    #undef LAUNCH_FUSED_A4K1
+    return hipGetLastError();
+}
+
+hipError_t quant_i8_from_bf16_amax(
+    const __hip_bfloat16* x,
+    float* row_amax,
+    int8_t* x_q,
+    int8_t* x_even,
+    int8_t* x_odd,
+    __half* x_scale,
+    int32_t* x_sum,
+    int M,
+    int K,
+    int group_size,
+    hipStream_t stream) {
+    if (!x || !row_amax || !x_scale || !x_sum) return hipErrorInvalidValue;
+    if (group_size != 256 && group_size != 64 && group_size != 32) return hipErrorInvalidValue;
+    if (M <= 0 || K <= 0 || (K % group_size) != 0) return hipErrorInvalidValue;
+
+    const dim3 grid(static_cast<unsigned>(M));
+    if (group_size == 256) {
+        quant_i8_from_bf16_amax_kernel<256><<<grid, 512, 0, stream>>>(
+            x, row_amax, x_q, x_even, x_odd, x_scale, x_sum, K);
+    } else if (group_size == 64) {
+        quant_i8_from_bf16_amax_kernel<64><<<grid, 512, 0, stream>>>(
+            x, row_amax, x_q, x_even, x_odd, x_scale, x_sum, K);
+    } else {
+        quant_i8_from_bf16_amax_kernel<32><<<grid, 512, 0, stream>>>(
+            x, row_amax, x_q, x_even, x_odd, x_scale, x_sum, K);
+    }
+    return hipGetLastError();
+}
+
+hipError_t gemm_fq4_w4a8_m16_gate_up_swiglu_bf16(
+    const uint8_t* Wg_packed,
+    const __half* Wg_scale,
+    const __half* Wg_offset,
+    const uint8_t* Wu_packed,
+    const __half* Wu_scale,
+    const __half* Wu_offset,
+    const int8_t* x_q,
+    const __half* x_scale,
+    const int32_t* x_sum,
+    __hip_bfloat16* d_swiglu,
+    float* row_amax,
+    int M,
+    int N,
+    int K,
+    int group_size,
+    hipStream_t stream,
+    int wg_row_stride_bytes,
+    int wu_row_stride_bytes) {
+    if (!Wg_packed || !Wg_scale || !Wg_offset ||
+        !Wu_packed || !Wu_scale || !Wu_offset ||
+        !x_q || !x_scale || !x_sum || !d_swiglu) {
+        return hipErrorInvalidValue;
+    }
+    if (group_size != 256) return hipErrorInvalidValue;
+    if (M <= 0 || M > 16 || N <= 0 || K <= 0 || (K % 256) != 0) return hipErrorInvalidValue;
+    int wg_stride = 0, wu_stride = 0;
+    if (!resolve_packed_row_stride(K, wg_row_stride_bytes, wg_stride) ||
+        !resolve_packed_row_stride(K, wu_row_stride_bytes, wu_stride)) {
+        return hipErrorInvalidValue;
+    }
+
+    const int n_groups = K / 256;
+    const dim3 grid(static_cast<unsigned>((N + 63) / 64));
+    const dim3 block(128);
+    const bool aligned = (M == 16) && ((N & 63) == 0) && ((K & 255) == 0);
+    if (aligned) {
+        gemm_fq4_w4a8_m16_gate_up_swiglu_kernel<64, false><<<grid, block, 0, stream>>>(
+            Wg_packed, Wg_scale, Wg_offset, Wu_packed, Wu_scale, Wu_offset,
+            x_q, x_scale, x_sum, d_swiglu, row_amax, M, N, K, wg_stride, wu_stride, n_groups);
+    } else {
+        gemm_fq4_w4a8_m16_gate_up_swiglu_kernel<64, true><<<grid, block, 0, stream>>>(
+            Wg_packed, Wg_scale, Wg_offset, Wu_packed, Wu_scale, Wu_offset,
+            x_q, x_scale, x_sum, d_swiglu, row_amax, M, N, K, wg_stride, wu_stride, n_groups);
+    }
+    return hipGetLastError();
 }
 
 hipError_t swiglu_quant_i8_bf16(

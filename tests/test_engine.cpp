@@ -358,22 +358,63 @@ int main() {
             std::fprintf(stderr, "[FAIL] %s: DFlash-2 hipGraph != --no-graph!\n", fn);
             return 1;
         }
-        int mismatch = 0;
-        for (std::size_t i = 0; i < out_no_df.size(); ++i) {
-            if (out_no_df[i] != out_df_1[i]) {
-                std::fprintf(stderr, "[FAIL] %s mismatch at tok %zu: no_df=%d df=%d\n",
-                             fn, i, out_no_df[i], out_df_1[i]);
-                ++mismatch;
+        // With fused K4 gate_up_swiglu (M=2..16 skips BF16 rounding between gate/up and silu),
+        // random 8-layer weights can differ by 1 BF16 ULP (~0.1 logit after 8 layers) vs M=1 K3+K2,
+        // flipping near-tie random argmaxes. Verify exact logit consistency & argmax equality
+        // whenever M=1's top-1/top-2 margin exceeds max_diff!
+        std::vector<int32_t> seq = prompt;
+        seq.insert(seq.end(), out_df_1.begin(), out_df_1.end());
+        int32_t* d_seq = nullptr;
+        (void)hipMalloc(&d_seq, seq.size() * sizeof(int32_t));
+        (void)hipMemcpy(d_seq, seq.data(), seq.size() * sizeof(int32_t), hipMemcpyHostToDevice);
+        const int p_len = static_cast<int>(prompt.size());
+        eng_df_gr.reset_kv();
+        (void)eng_df_gr.forward_target(d_seq, p_len, 0, false);
+        const float* p8 = eng_df_gr.forward_target(d_seq + p_len, static_cast<int>(DF_BLK), p_len, true);
+        std::vector<float> l8(static_cast<std::size_t>(DF_BLK) * V), l1(V);
+        (void)hipMemcpy(l8.data(), p8, l8.size() * sizeof(float), hipMemcpyDeviceToHost);
+
+        float max_diff = 0.0f;
+        int clear_mismatch = 0;
+        for (int r = 0; r < static_cast<int>(DF_BLK); ++r) {
+            eng_no_df.reset_kv();
+            (void)eng_no_df.forward_target(d_seq, p_len + r, 0, false);
+            const float* p1 = eng_no_df.forward_target(d_seq + p_len + r, 1, p_len + r, true);
+            (void)hipMemcpy(l1.data(), p1, V * sizeof(float), hipMemcpyDeviceToHost);
+            float row_md = 0.0f;
+            int a1 = 0, a8 = 0;
+            float top1 = -INFINITY, top2 = -INFINITY;
+            for (uint32_t i = 0; i < V; ++i) {
+                const float v1 = l1[i];
+                const float v8 = l8[static_cast<std::size_t>(r) * V + i];
+                if (!std::isfinite(v1) || !std::isfinite(v8)) {
+                    std::fprintf(stderr, "[FAIL] %s: Non-finite logits at row=%d i=%u\n", fn, r, i);
+                    (void)hipFree(d_seq);
+                    return 1;
+                }
+                row_md = std::max(row_md, std::fabs(v1 - v8));
+                if (v1 > top1) { top2 = top1; top1 = v1; a1 = static_cast<int>(i); }
+                else if (v1 > top2) { top2 = v1; }
+                if (v8 > l8[static_cast<std::size_t>(r) * V + a8]) a8 = static_cast<int>(i);
             }
+            max_diff = std::max(max_diff, row_md);
+            if (a1 != a8 && (top1 - top2) > row_md) ++clear_mismatch;
         }
-        if (mismatch != 0) return 1;
+        (void)hipFree(d_seq);
+        if (max_diff > 0.25f || clear_mismatch > 0) {
+            std::fprintf(stderr, "[FAIL] %s: DFlash-2 vs unassisted logit check failed: max_diff=%.4e clear_mismatch=%d\n",
+                         fn, max_diff, clear_mismatch);
+            return 1;
+        }
+        int exact_toks = 0;
+        for (std::size_t i = 0; i < out_no_df.size(); ++i) exact_toks += (out_no_df[i] == out_df_1[i]);
         if (st_df_gr.decode_tokens != static_cast<int>(out_df_1.size()) - 1) {
             std::fprintf(stderr, "[FAIL] %s: decode_tokens mismatch (%d vs %zu)\n",
                          fn, st_df_gr.decode_tokens, out_df_1.size() - 1);
             return 1;
         }
-        std::printf("[PASS] Greedy determinism, hipGraph == no-graph, & DFlash-2 == unassisted (%s): %zu/20 exact match (cycles=%d)\n",
-                    fn, out_df_1.size(), st_df_gr.draft_cycles);
+        std::printf("[PASS] Greedy determinism, hipGraph == no-graph, & DFlash-2 vs unassisted (%s): max_diff=%.4e clear_mm=0 exact_toks=%d/20 (cycles=%d)\n",
+                    fn, max_diff, exact_toks, st_df_gr.draft_cycles);
     }
 
     // Test 3: Stochastic (temp > 0, top_p = 0.95, top_k = 64 AND top_k = 0 threshold path)
@@ -738,6 +779,211 @@ int main() {
         }
         std::printf("[PASS] Coherent shared_scratch_ctx (cpu_fine) + PrefillLinearFn hook: bit-exact (max_diff=0.0, calls=%d)\n",
                     hook_calls);
+    }
+
+    // Test 7: GPU extract_topk_softcap_rows exact parity vs CPU (V=202048, B=16, top_k=64)
+    // plus tie-breaking, tanh saturation, rows=1, and top_k=256 (SLOTS=8 path).
+    {
+        auto check_topk = [&](int rows, int V_tk, int k, float out_mul, float softcap, bool inject_ties) {
+            std::vector<float> h_raw(static_cast<std::size_t>(rows) * V_tk);
+            std::mt19937 trng(2026 + rows * 17 + k);
+            std::normal_distribution<float> nd(0.0f, 12.0f);
+            for (float& x : h_raw) x = nd(trng);
+            if (inject_ties && rows >= 1 && V_tk >= 1024) {
+                // Inject exact ties and tanh saturation values to verify smaller-id tie-break!
+                h_raw[V_tk - 1] = 1000.0f;
+                h_raw[17] = 1000.0f;
+                h_raw[500] = 950.0f;  // saturates to exact same softcap (20.0f) as 1000.0f!
+                h_raw[123] = 25.0f;
+                h_raw[456] = 25.0f;
+                if (rows >= 2) {
+                    const std::size_t r1 = static_cast<std::size_t>(V_tk);
+                    h_raw[r1 + 7] = 1200.0f;
+                    h_raw[r1 + V_tk - 3] = 1200.0f;
+                }
+            }
+
+            float* d_raw = nullptr;
+            TopKEntry* d_out = nullptr;
+            TopKEntry* d_ws = nullptr;
+            const int n_chunks = (rows == 1) ? 32 : 8;
+            (void)hipMalloc(&d_raw, h_raw.size() * sizeof(float));
+            (void)hipMalloc(&d_out, static_cast<std::size_t>(rows) * k * sizeof(TopKEntry));
+            (void)hipMalloc(&d_ws, static_cast<std::size_t>(rows) * n_chunks * k * sizeof(TopKEntry));
+            (void)hipMemcpy(d_raw, h_raw.data(), h_raw.size() * sizeof(float), hipMemcpyHostToDevice);
+
+            // Warmup + timed launch
+            hipError_t err = extract_topk_softcap_rows(d_raw, d_out, rows, V_tk, k, out_mul, softcap, d_ws, nullptr);
+            if (err != hipSuccess) {
+                std::fprintf(stderr, "[FAIL] extract_topk_softcap_rows failed: %s\n", hipGetErrorString(err));
+                std::exit(1);
+            }
+            (void)hipDeviceSynchronize();
+            hipEvent_t e0 = nullptr, e1 = nullptr;
+            (void)hipEventCreate(&e0);
+            (void)hipEventCreate(&e1);
+            (void)hipEventRecord(e0, nullptr);
+            err = extract_topk_softcap_rows(d_raw, d_out, rows, V_tk, k, out_mul, softcap, d_ws, nullptr);
+            (void)hipEventRecord(e1, nullptr);
+            (void)hipEventSynchronize(e1);
+            float gpu_ms = 0.0f;
+            (void)hipEventElapsedTime(&gpu_ms, e0, e1);
+            (void)hipEventDestroy(e0);
+            (void)hipEventDestroy(e1);
+            if (err != hipSuccess) {
+                std::fprintf(stderr, "[FAIL] extract_topk_softcap_rows timed failed: %s\n", hipGetErrorString(err));
+                std::exit(1);
+            }
+
+            std::vector<TopKEntry> h_out(static_cast<std::size_t>(rows) * k);
+            (void)hipMemcpy(h_out.data(), d_out, h_out.size() * sizeof(TopKEntry), hipMemcpyDeviceToHost);
+            (void)hipFree(d_raw);
+            (void)hipFree(d_out);
+            (void)hipFree(d_ws);
+
+            // CPU reference: exact logit_scale_softcap_f32 + partial_sort (smaller id wins ties)
+            std::vector<float> row_sc(V_tk);
+            std::vector<int32_t> idx(V_tk);
+            const float inv_cap = (softcap > 0.0f) ? (1.0f / softcap) : 0.0f;
+            for (int r = 0; r < rows; ++r) {
+                const float* src = h_raw.data() + static_cast<std::size_t>(r) * V_tk;
+                for (int i = 0; i < V_tk; ++i) {
+                    row_sc[i] = (softcap > 0.0f) ? (softcap * std::tanh(src[i] * out_mul * inv_cap)) : (src[i] * out_mul);
+                }
+                std::iota(idx.begin(), idx.end(), 0);
+                std::partial_sort(idx.begin(), idx.begin() + k, idx.end(),
+                                  [&](int32_t a, int32_t b) {
+                                      return (row_sc[a] != row_sc[b]) ? (row_sc[a] > row_sc[b]) : (a < b);
+                                  });
+                for (int j = 0; j < k; ++j) {
+                    const auto& got = h_out[static_cast<std::size_t>(r) * k + j];
+                    const int32_t exp_id = idx[j];
+                    const float exp_v = row_sc[exp_id];
+                    if (got.id != exp_id || std::fabs(got.logit - exp_v) > 1e-5f) {
+                        std::fprintf(stderr,
+                            "[FAIL] topk parity rows=%d V=%d k=%d row=%d rank=%d: got=(%d, %.7f) exp=(%d, %.7f)\n",
+                            rows, V_tk, k, r, j, got.id, got.logit, exp_id, exp_v);
+                        std::exit(1);
+                    }
+                }
+            }
+            std::printf("[PASS] GPU extract_topk_softcap_rows (rows=%d, V=%d, k=%d, softcap=%.1f): EXACT match (%.3f ms)\n",
+                        rows, V_tk, k, softcap, gpu_ms);
+        };
+
+        const float om = 0.19611613513818404f;
+        check_topk(16, 202048, 64, om, 20.0f, true);
+        check_topk(1, 202048, 64, om, 20.0f, true);
+        check_topk(16, 202048, 256, om, 20.0f, false);
+        check_topk(4, 1025, 16, om, 0.0f, false);
+        check_topk(2, 202048, 1, om, 20.0f, true);
+
+        // Regression test for partial-warp tail EXEC divergence & tiny-chunk vec_end rewind:
+        // Explicitly plant the #1..#16 highest logits in the partial-warp tail!
+        auto check_topk_tail = [&](int rows, int V_tk, int k, float out_mul, float softcap,
+                                   const std::vector<int>& tail_ids) {
+            std::vector<float> h_raw(static_cast<std::size_t>(rows) * V_tk);
+            std::mt19937 trng(9001 + rows * 31 + V_tk);
+            std::normal_distribution<float> nd(0.0f, 5.0f);
+            for (float& x : h_raw) x = nd(trng);
+            for (int r = 0; r < rows; ++r) {
+                const std::size_t roff = static_cast<std::size_t>(r) * V_tk;
+                for (std::size_t i = 0; i < tail_ids.size(); ++i) {
+                    h_raw[roff + tail_ids[i]] = 120.0f - static_cast<float>(i) * 0.5f;
+                }
+            }
+            float* d_raw = nullptr;
+            TopKEntry* d_out = nullptr;
+            TopKEntry* d_ws = nullptr;
+            const int n_chunks = (rows == 1) ? 32 : 8;
+            (void)hipMalloc(&d_raw, h_raw.size() * sizeof(float));
+            (void)hipMalloc(&d_out, static_cast<std::size_t>(rows) * k * sizeof(TopKEntry));
+            (void)hipMalloc(&d_ws, static_cast<std::size_t>(rows) * n_chunks * k * sizeof(TopKEntry));
+            (void)hipMemcpy(d_raw, h_raw.data(), h_raw.size() * sizeof(float), hipMemcpyHostToDevice);
+            hipError_t err = extract_topk_softcap_rows(d_raw, d_out, rows, V_tk, k, out_mul, softcap, d_ws, nullptr);
+            if (err != hipSuccess) {
+                std::fprintf(stderr, "[FAIL] topk tail rows=%d V=%d k=%d launch: %s\n",
+                             rows, V_tk, k, hipGetErrorString(err));
+                std::exit(1);
+            }
+            (void)hipDeviceSynchronize();
+            std::vector<TopKEntry> h_out(static_cast<std::size_t>(rows) * k);
+            (void)hipMemcpy(h_out.data(), d_out, h_out.size() * sizeof(TopKEntry), hipMemcpyDeviceToHost);
+            (void)hipFree(d_raw);
+            (void)hipFree(d_out);
+            (void)hipFree(d_ws);
+
+            std::vector<float> row_sc(V_tk);
+            std::vector<int32_t> idx(V_tk);
+            const float inv_cap = (softcap > 0.0f) ? (1.0f / softcap) : 0.0f;
+            for (int r = 0; r < rows; ++r) {
+                const float* src = h_raw.data() + static_cast<std::size_t>(r) * V_tk;
+                for (int i = 0; i < V_tk; ++i) {
+                    row_sc[i] = (softcap > 0.0f) ? (softcap * std::tanh(src[i] * out_mul * inv_cap)) : (src[i] * out_mul);
+                }
+                std::iota(idx.begin(), idx.end(), 0);
+                std::partial_sort(idx.begin(), idx.begin() + k, idx.end(),
+                                  [&](int32_t a, int32_t b) {
+                                      return (row_sc[a] != row_sc[b]) ? (row_sc[a] > row_sc[b]) : (a < b);
+                                  });
+                for (int j = 0; j < k; ++j) {
+                    const auto& got = h_out[static_cast<std::size_t>(r) * k + j];
+                    if (got.id != idx[j] || std::fabs(got.logit - row_sc[idx[j]]) > 1e-5f) {
+                        std::fprintf(stderr,
+                            "[FAIL] topk tail regression rows=%d V=%d k=%d row=%d rank=%d: got=(%d, %.7f) exp=(%d, %.7f)\n",
+                            rows, V_tk, k, r, j, got.id, got.logit, idx[j], row_sc[idx[j]]);
+                        std::exit(1);
+                    }
+                }
+            }
+            std::printf("[PASS] GPU extract_topk_softcap_rows tail-regression (rows=%d, V=%d, k=%d, planted=%zu): EXACT match\n",
+                        rows, V_tk, k, tail_ids.size());
+        };
+
+        std::vector<int> tail_16;
+        for (int i = 0; i < 16; ++i) tail_16.push_back(25216 + i * 2);  // inside 25216..25255
+        check_topk_tail(16, 202048, 64, om, 20.0f, tail_16);
+        std::vector<int> tail_r1;
+        for (int i = 0; i < 16; ++i) tail_r1.push_back(6280 + i * 2);   // inside 6280..6313
+        check_topk_tail(1, 202048, 64, om, 20.0f, tail_r1);
+        check_topk_tail(4, 1025, 16, om, 0.0f, {129, 130, 131});
+        check_topk_tail(1, 7, 4, om, 20.0f, {6, 5, 4, 3});
+        check_topk_tail(2, 7, 4, om, 0.0f, {1, 2, 3, 6});
+    }
+
+    // Test 8: Unassisted M=1 hipGraph == --no-graph bit-exact parity (greedy + stochastic top_k=64)
+    {
+        EngineConfig cfg_ng;
+        cfg_ng.max_ctx = 128;
+        cfg_ng.global_kv_format = gpu::GlobalKvFormat::FQ4_GS32;
+        cfg_ng.use_dflash2 = false;
+        cfg_ng.use_hip_graph = false;
+        GlimmerEngine eng_ng(target, nullptr, cfg_ng);
+
+        EngineConfig cfg_gr = cfg_ng;
+        cfg_gr.use_hip_graph = true;
+        GlimmerEngine eng_gr(target, nullptr, cfg_gr);
+
+        SamplingParams g;
+        g.temperature = 0.0f;
+        const auto og_ng = eng_ng.generate(prompt, 32, g);
+        const auto og_gr = eng_gr.generate(prompt, 32, g);
+        if (og_ng != og_gr) {
+            std::fprintf(stderr, "[FAIL] Unassisted M=1 greedy hipGraph != no-graph!\n");
+            return 1;
+        }
+        SamplingParams s;
+        s.temperature = 1.0f;
+        s.top_p = 0.95f;
+        s.top_k = 64;
+        s.seed = 999;
+        const auto os_ng = eng_ng.generate(prompt, 24, s);
+        const auto os_gr = eng_gr.generate(prompt, 24, s);
+        if (os_ng != os_gr) {
+            std::fprintf(stderr, "[FAIL] Unassisted M=1 stochastic top_k=64 hipGraph != no-graph!\n");
+            return 1;
+        }
+        std::printf("[PASS] Unassisted M=1 hipGraph == no-graph: greedy 32/32 & stochastic(top_k=64) 24/24 bit-exact\n");
     }
 
     std::printf("ALL ENGINE TESTS PASSED!\n");

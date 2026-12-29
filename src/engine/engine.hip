@@ -365,6 +365,250 @@ __global__ void argmax_f32_rows_kernel(
     }
 }
 
+__device__ __forceinline__ bool topk_better(float va, int32_t ia, float vb, int32_t ib) {
+    return (va > vb) || (va == vb && ia < ib);
+}
+
+__device__ __forceinline__ float apply_logit_transform(float x, float out_mul, float softcap, float inv_cap) {
+    const float v = (softcap > 0.0f) ? (softcap * tanhf(x * out_mul * inv_cap)) : (x * out_mul);
+    return isnan(v) ? -INFINITY : v;
+}
+
+// Stage 1: Exact register-sorted warp-ballot-filtered top-K per vocab chunk with fused
+// output_multiplier + tanh softcap. Zero LDS traffic during the entire vocab scan!
+// SLOTS * 32 is max top_k supported (SLOTS=2 -> top_k<=64, SLOTS=8 -> top_k<=256).
+template <int SLOTS>
+__global__ void topk_softcap_stage1_kernel(
+    const float* __restrict__ logits,
+    TopKEntry* __restrict__ chunk_out,
+    int V,
+    int top_k,
+    int n_chunks,
+    float out_mul,
+    float softcap) {
+    constexpr int MAX_K = SLOTS * 32;
+    constexpr int NW = 8;
+    __shared__ float s_vals[NW][MAX_K];
+    __shared__ int32_t s_ids[NW][MAX_K];
+
+    const int chunk = blockIdx.x;
+    const int row = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    const int chunk_size = (V + n_chunks - 1) / n_chunks;
+    const int start = chunk * chunk_size;
+    const int end = min(V, start + chunk_size);
+    if (start >= end) {
+        if (warp == 0) {
+            const int64_t out_off = (static_cast<int64_t>(row) * n_chunks + chunk) * top_k;
+            for (int k = lane; k < top_k; k += 32) {
+                chunk_out[out_off + k] = TopKEntry{INT32_MAX, -INFINITY};
+            }
+        }
+        return;
+    }
+
+    const float* r = logits + static_cast<int64_t>(row) * V;
+    const float inv_cap = (softcap > 0.0f) ? (1.0f / softcap) : 0.0f;
+
+    // Each lane owns SLOTS sorted ranks: s*32 + lane.
+    float my_v[SLOTS];
+    int32_t my_id[SLOTS];
+    #pragma unroll
+    for (int s = 0; s < SLOTS; ++s) {
+        my_v[s] = -INFINITY;
+        my_id[s] = INT32_MAX;
+    }
+
+    const int floor_slot = (top_k - 1) >> 5;
+    const int floor_lane = (top_k - 1) & 31;
+    float floor_v = -INFINITY;
+    int32_t floor_id = INT32_MAX;
+
+    auto warp_insert = [&](float lv, int32_t li) __attribute__((always_inline)) {
+        int pos = MAX_K;
+        #pragma unroll
+        for (int s = 0; s < SLOTS; ++s) {
+            const uint32_t m = static_cast<uint32_t>(__ballot(topk_better(lv, li, my_v[s], my_id[s])));
+            if (pos == MAX_K && m != 0u) pos = s * 32 + (__ffs(m) - 1);
+        }
+        if (pos >= top_k) return;
+
+        float prev_v[SLOTS];
+        int32_t prev_id[SLOTS];
+        #pragma unroll
+        for (int s = 0; s < SLOTS; ++s) {
+            prev_v[s] = __shfl_up(my_v[s], 1, 32);
+            prev_id[s] = __shfl_up(my_id[s], 1, 32);
+        }
+        float carry_v = -INFINITY;
+        int32_t carry_id = INT32_MAX;
+        #pragma unroll
+        for (int s = 0; s < SLOTS; ++s) {
+            const float next_carry_v = __shfl(my_v[s], 31, 32);
+            const int32_t next_carry_id = __shfl(my_id[s], 31, 32);
+            const int rank = s * 32 + lane;
+            if (rank == pos) {
+                my_v[s] = lv;
+                my_id[s] = li;
+            } else if (rank > pos) {
+                my_v[s] = (lane == 0) ? carry_v : prev_v[s];
+                my_id[s] = (lane == 0) ? carry_id : prev_id[s];
+            }
+            carry_v = next_carry_v;
+            carry_id = next_carry_id;
+        }
+        #pragma unroll
+        for (int s = 0; s < SLOTS; ++s) {
+            if (s == floor_slot) {
+                floor_v = __shfl(my_v[s], floor_lane, 32);
+                floor_id = __shfl(my_id[s], floor_lane, 32);
+            }
+        }
+    };
+
+    const bool aligned = ((reinterpret_cast<uintptr_t>(r) & 15u) == 0u);
+    int cur = start;
+    if (aligned) {
+        const int head_end = min(end, (cur + 3) & ~3);
+        for (int blk = cur; blk < head_end; blk += 256) {
+            const int idx = blk + tid;
+            const bool in_b = (idx < head_end);
+            const float v = in_b ? apply_logit_transform(r[idx], out_mul, softcap, inv_cap) : -INFINITY;
+            uint32_t mask = static_cast<uint32_t>(__ballot(in_b && topk_better(v, idx, floor_v, floor_id)));
+            while (mask != 0u) {
+                const int src = __ffs(mask) - 1;
+                mask &= mask - 1u;
+                const float lv = __shfl(v, src, 32);
+                const int32_t li = __shfl(idx, src, 32);
+                if (topk_better(lv, li, floor_v, floor_id)) warp_insert(lv, li);
+            }
+        }
+        cur = head_end;
+
+        const int vec_end = max(cur, end & ~3);
+        for (int blk = cur; blk < vec_end; blk += 1024) {
+            const int base = blk + tid * 4;
+            const bool in_b = (base < vec_end);
+            float v0 = -INFINITY, v1 = -INFINITY, v2 = -INFINITY, v3 = -INFINITY;
+            float mx = -INFINITY;
+            if (in_b) {
+                const float4 f4 = *reinterpret_cast<const float4*>(r + base);
+                v0 = apply_logit_transform(f4.x, out_mul, softcap, inv_cap);
+                v1 = apply_logit_transform(f4.y, out_mul, softcap, inv_cap);
+                v2 = apply_logit_transform(f4.z, out_mul, softcap, inv_cap);
+                v3 = apply_logit_transform(f4.w, out_mul, softcap, inv_cap);
+                mx = fmaxf(fmaxf(v0, v1), fmaxf(v2, v3));
+            }
+            uint32_t mask = static_cast<uint32_t>(__ballot(in_b && (mx >= floor_v)));
+            while (mask != 0u) {
+                const int src = __ffs(mask) - 1;
+                mask &= mask - 1u;
+                const int32_t li = __shfl(base, src, 32);
+                const float lv0 = __shfl(v0, src, 32);
+                const float lv1 = __shfl(v1, src, 32);
+                const float lv2 = __shfl(v2, src, 32);
+                const float lv3 = __shfl(v3, src, 32);
+                if (topk_better(lv0, li + 0, floor_v, floor_id)) warp_insert(lv0, li + 0);
+                if (topk_better(lv1, li + 1, floor_v, floor_id)) warp_insert(lv1, li + 1);
+                if (topk_better(lv2, li + 2, floor_v, floor_id)) warp_insert(lv2, li + 2);
+                if (topk_better(lv3, li + 3, floor_v, floor_id)) warp_insert(lv3, li + 3);
+            }
+        }
+        cur = vec_end;
+    }
+
+    // Scalar tail (or unaligned fallback)
+    for (int base = cur; base < end; base += 256) {
+        const int idx = base + tid;
+        const bool in_b = (idx < end);
+        const float v = in_b ? apply_logit_transform(r[idx], out_mul, softcap, inv_cap) : -INFINITY;
+        uint32_t mask = static_cast<uint32_t>(__ballot(in_b && topk_better(v, idx, floor_v, floor_id)));
+        while (mask != 0u) {
+            const int src = __ffs(mask) - 1;
+            mask &= mask - 1u;
+            const float lv = __shfl(v, src, 32);
+            const int32_t li = __shfl(idx, src, 32);
+            if (topk_better(lv, li, floor_v, floor_id)) warp_insert(lv, li);
+        }
+    }
+
+    #pragma unroll
+    for (int s = 0; s < SLOTS; ++s) {
+        const int rank = s * 32 + lane;
+        if (rank < top_k) {
+            s_vals[warp][rank] = my_v[s];
+            s_ids[warp][rank] = my_id[s];
+        }
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        int head = 0;  // lane l in 0..7 owns warp l's sorted list head
+        const int64_t out_off = (static_cast<int64_t>(row) * n_chunks + chunk) * top_k;
+        for (int k = 0; k < top_k; ++k) {
+            float v = (lane < NW && head < top_k) ? s_vals[lane][head] : -INFINITY;
+            int32_t id = (lane < NW && head < top_k) ? s_ids[lane][head] : INT32_MAX;
+            int src = lane;
+            #pragma unroll
+            for (int off = NW / 2; off > 0; off >>= 1) {
+                const float ov = __shfl_xor(v, off, NW);
+                const int32_t oi = __shfl_xor(id, off, NW);
+                const int os = __shfl_xor(src, off, NW);
+                if (topk_better(ov, oi, v, id)) {
+                    v = ov;
+                    id = oi;
+                    src = os;
+                }
+            }
+            const int win_w = __shfl(src, 0, NW);
+            if (lane == 0) {
+                chunk_out[out_off + k] = TopKEntry{id, v};
+            }
+            if (lane == win_w) ++head;
+        }
+    }
+}
+
+// Stage 2: Warp-parallel k-way merge across n_chunks (<= 32) sorted top-K lists.
+__global__ void topk_softcap_stage2_kernel(
+    const TopKEntry* __restrict__ chunk_in,
+    TopKEntry* __restrict__ out,
+    int top_k,
+    int n_chunks) {
+    const int row = blockIdx.x;
+    const int lane = threadIdx.x;
+    const int64_t base = static_cast<int64_t>(row) * n_chunks * top_k;
+    const int64_t out_base = static_cast<int64_t>(row) * top_k;
+
+    int head = 0;
+    for (int k = 0; k < top_k; ++k) {
+        const bool active = (lane < n_chunks) && (head < top_k);
+        TopKEntry e = active ? chunk_in[base + lane * top_k + head] : TopKEntry{INT32_MAX, -INFINITY};
+        float v = e.logit;
+        int32_t id = e.id;
+        int src = lane;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor(v, off, 32);
+            const int32_t oi = __shfl_xor(id, off, 32);
+            const int os = __shfl_xor(src, off, 32);
+            if (topk_better(ov, oi, v, id)) {
+                v = ov;
+                id = oi;
+                src = os;
+            }
+        }
+        const int win_c = __shfl(src, 0, 32);
+        if (lane == 0) {
+            out[out_base + k] = TopKEntry{id, v};
+        }
+        if (lane == win_c) ++head;
+    }
+}
+
 // Single-thread deterministic DFlash-2 greedy lattice walk (for graph-agnostic reuse).
 __global__ void df_greedy_walk_kernel(
     const int32_t* __restrict__ cand_ids,
@@ -395,6 +639,36 @@ inline double elapsed_ms(std::chrono::steady_clock::time_point t0,
 }
 
 }  // namespace
+
+hipError_t extract_topk_softcap_rows(
+    const float* logits,
+    TopKEntry* out,
+    int rows,
+    int V,
+    int top_k,
+    float out_mul,
+    float softcap,
+    TopKEntry* chunk_ws,
+    hipStream_t stream) {
+    if (!logits || !out || !chunk_ws || rows <= 0 || V <= 0 ||
+        top_k <= 0 || top_k > kMaxGpuTopK || top_k > V) {
+        return hipErrorInvalidValue;
+    }
+    const int n_chunks = (rows == 1) ? 32 : 8;
+    dim3 s1_grid(n_chunks, rows);
+    if (top_k <= 64) {
+        topk_softcap_stage1_kernel<2><<<s1_grid, 256, 0, stream>>>(
+            logits, chunk_ws, V, top_k, n_chunks, out_mul, softcap);
+    } else {
+        topk_softcap_stage1_kernel<8><<<s1_grid, 256, 0, stream>>>(
+            logits, chunk_ws, V, top_k, n_chunks, out_mul, softcap);
+    }
+    hipError_t err = hipGetLastError();
+    if (err != hipSuccess) return err;
+
+    topk_softcap_stage2_kernel<<<rows, 32, 0, stream>>>(chunk_ws, out, top_k, n_chunks);
+    return hipGetLastError();
+}
 
 // -----------------------------------------------------------------------------
 // Zero-drain async profiling event pool
@@ -654,6 +928,11 @@ void GlimmerEngine::alloc_caches_and_scratch() {
         alloc_scratch_bytes(static_cast<std::size_t>(max_m_) * max_gs_groups * sizeof(int32_t), "d_xsum"));
     d_logits_ = hip_alloc<float>(static_cast<std::size_t>(max_logit_rows_) * V_, "d_logits");
     d_argmax_ = hip_alloc<int32_t>(max_logit_rows_, "d_argmax");
+    d_ffn_amax_ = hip_alloc<float>(max_m_, "d_ffn_amax");
+    hip_check(hipMemset(d_ffn_amax_, 0, static_cast<std::size_t>(max_m_) * sizeof(float)), "zero d_ffn_amax");
+    const std::size_t topk_max_row_chunks = std::max<std::size_t>(32u, static_cast<std::size_t>(max_logit_rows_) * 8u);
+    d_topk_chunks_ = hip_alloc<TopKEntry>(topk_max_row_chunks * kMaxGpuTopK, "d_topk_chunks");
+    d_topk_out_ = hip_alloc<TopKEntry>(static_cast<std::size_t>(max_logit_rows_) * kMaxGpuTopK, "d_topk_out");
 
     // Size attention workspace for worst-case decode/verify split-KV OR prefill
     const int max_glob_splits = gpu::flash_attn_default_num_splits(1, cfg_.max_ctx);
@@ -673,16 +952,20 @@ void GlimmerEngine::alloc_caches_and_scratch() {
         gpu::gemm_fq4_w4a16_splitk_workspace_bytes(sk_m, sk_n, 2));
     d_splitk_ws_ = hip_alloc<float>(splitk_ws_bytes_ / sizeof(float), "d_splitk_ws");
 
-    // Fixed split counts for steady-state verify (guarantee graph == --no-graph bit-exactness).
+    // Fixed split counts for steady-state verify & M=1 (guarantee graph == --no-graph bit-exactness).
     // Keep 1 split on tiny windows/contexts (< 512) so short runs and test_engine match M=1
-    // reduction order bit-exact with zero empty-split overhead; use 4 splits on real 512+
-    // windows/contexts so 39 SWA layers saturate 16+ blocks on 32 CUs once pos >= 256.
+    // reduction order bit-exact with zero empty-split overhead; use 4 SWA / 8 global splits on
+    // real 512+ windows/contexts (Pass 2 measured global s8 beats s16/s32/s64 across ctx=128..32768).
     verify_swa_splits_ = (swa_window_ >= 512 && cfg_.max_ctx >= 512) ? 4 : 1;
-    verify_glob_splits_ = gpu::flash_attn_default_num_splits(std::max(1, max_logit_rows_), cfg_.max_ctx);
+    verify_glob_splits_ = (cfg_.max_ctx > 512) ? 8 : 1;
+    m1_swa_splits_ = (swa_window_ >= 512 && cfg_.max_ctx >= 512) ? 4 : 1;
+    m1_glob_splits_ = (cfg_.max_ctx > 512) ? 8 : 1;
     df_attn_splits_ = 4;
 
     // Pinned host scratch & preallocated sampling buffers
     h_argmax_ = hip_alloc_pinned<int32_t>(max_logit_rows_, "h_argmax");
+    h_m1_tok_ = hip_alloc_pinned<int32_t>(1, "h_m1_tok");
+    h_topk_out_ = hip_alloc_pinned<TopKEntry>(static_cast<std::size_t>(max_logit_rows_) * kMaxGpuTopK, "h_topk_out");
     h_logits_.resize(V_);
     h_probs_.resize(V_);
     h_top_idx_.resize(V_);
@@ -759,6 +1042,10 @@ void GlimmerEngine::free_all() noexcept {
         (void)hipGraphExecDestroy(verify_graph_exec_);
         verify_graph_exec_ = nullptr;
     }
+    if (decode_m1_graph_exec_) {
+        (void)hipGraphExecDestroy(decode_m1_graph_exec_);
+        decode_m1_graph_exec_ = nullptr;
+    }
     if (draft_graph_exec_) {
         (void)hipGraphExecDestroy(draft_graph_exec_);
         draft_graph_exec_ = nullptr;
@@ -798,6 +1085,9 @@ void GlimmerEngine::free_all() noexcept {
     freep(d_xodd_);
     freep(d_logits_);
     freep(d_argmax_);
+    freep(d_ffn_amax_);
+    freep(d_topk_chunks_);
+    freep(d_topk_out_);
     freep(d_attn_ws_);
     freep(d_splitk_ws_);
     freep(d_graph_state_);
@@ -845,6 +1135,8 @@ void GlimmerEngine::free_all() noexcept {
 
     free_host(h_draft_ids_);
     free_host(h_argmax_);
+    free_host(h_m1_tok_);
+    free_host(h_topk_out_);
     free_host(h_blk_);
     free_host(h_verify_ids_);
     free_host(h_cand_ids_);
@@ -865,7 +1157,7 @@ void GlimmerEngine::warmup_graphs() {
     if (!verify_graph_exec_) {
         StreamCaptureGuard guard(stream_, "verify begin capture");
         (void)run_target_forward_body(d_tokens_, df_block_size_, 0, &d_graph_state_->start_pos,
-                                      true, verify_swa_splits_, verify_glob_splits_, nullptr);
+                                      true, false, verify_swa_splits_, verify_glob_splits_, nullptr);
         hipGraph_t graph = guard.finish("verify end capture");
         hipError_t err = hipGraphInstantiate(&verify_graph_exec_, graph, nullptr, nullptr, 0);
         (void)hipGraphDestroy(graph);
@@ -896,6 +1188,10 @@ void GlimmerEngine::reset_kv() {
         hip_check(hipMemsetAsync(df_swa_k_pool_, 0, bytes, stream_), "reset df_swa_k");
         hip_check(hipMemsetAsync(df_swa_v_pool_, 0, bytes, stream_), "reset df_swa_v");
     }
+    if (d_ffn_amax_) {
+        hip_check(hipMemsetAsync(d_ffn_amax_, 0, static_cast<std::size_t>(max_m_) * sizeof(float), stream_),
+                  "reset d_ffn_amax");
+    }
     hip_check(hipStreamSynchronize(stream_), "reset_kv sync");
     profile_events_used_ = 0;
 }
@@ -924,18 +1220,13 @@ void GlimmerEngine::linear_fq4_bf16(const FQ4TensorView& W,
         return;
     }
     if (M <= 16) {
-        if (N == H_ && K == q_dim_ && (K % 256) == 0 && splitk_ws_bytes_ >= gpu::gemm_fq4_w4a8_m16_splitk_workspace_bytes(M, N, 1)) {
+        // At full 2000 MHz FCLK, down_proj (6656x19968) with BN=64 split_k=2 (208 blocks, 124 VGPR)
+        // beats BN=32 split_k=1 (152 VGPR) by ~2.15 ms/52 layers; o_proj uses direct BN=32 sk=1.
+        if (N == H_ && K == I_ && (K % 512) == 0 &&
+            splitk_ws_bytes_ >= gpu::gemm_fq4_w4a8_m16_splitk_workspace_bytes(M, N, 2)) {
             hip_check(gpu::gemm_fq4_w4a8_m16_splitk_bf16(
                           W.weight_packed, W.weight_scale, W.weight_offset,
-                          x_q, x_scale, x_sum, y, M, N, K, gs, 1, 32,
-                          d_splitk_ws_, splitk_ws_bytes_, stream_, stride),
-                      "gemm_fq4_w4a8_m16_splitk_bf16(o_proj)");
-            return;
-        }
-        if (N == H_ && K == I_ && (K % 512) == 0 && splitk_ws_bytes_ >= gpu::gemm_fq4_w4a8_m16_splitk_workspace_bytes(M, N, 2)) {
-            hip_check(gpu::gemm_fq4_w4a8_m16_splitk_bf16(
-                          W.weight_packed, W.weight_scale, W.weight_offset,
-                          x_q, x_scale, x_sum, y, M, N, K, gs, 2, 32,
+                          x_q, x_scale, x_sum, y, M, N, K, gs, 2, 64,
                           d_splitk_ws_, splitk_ws_bytes_, stream_, stride),
                       "gemm_fq4_w4a8_m16_splitk_bf16(down_proj)");
             return;
@@ -1003,13 +1294,15 @@ void GlimmerEngine::linear_fq4_w4a16_bf16(const FQ4TensorView& W,
 void GlimmerEngine::linear_fq4_w4a16_f32(const FQ4TensorView& W,
                                          const __hip_bfloat16* x,
                                          float* y,
-                                         int M) {
+                                         int M,
+                                         float out_mul,
+                                         float softcap) {
     hip_check(gpu::gemm_fq4_w4a16_f32(
                   W.weight_packed, W.weight_scale, W.weight_offset,
                   x, y, M, static_cast<int>(W.n), static_cast<int>(W.k),
                   static_cast<int>(W.group_size), stream_,
                   static_cast<int>(W.packed_row_stride_bytes),
-                  /*split_k=*/1, nullptr, 0),
+                  /*split_k=*/1, nullptr, 0, out_mul, softcap),
               "gemm_fq4_w4a16_f32");
 }
 
@@ -1021,6 +1314,7 @@ const float* GlimmerEngine::run_target_forward_body(const int32_t* d_tokens,
                                                     int start_pos,
                                                     const int32_t* d_start_pos,
                                                     bool compute_all_logits,
+                                                    bool apply_logit_softcap,
                                                     int forced_swa_splits,
                                                     int forced_glob_splits,
                                                     GenerationStats* stats) {
@@ -1033,6 +1327,8 @@ const float* GlimmerEngine::run_target_forward_body(const int32_t* d_tokens,
     const float out_mul = static_cast<float>(p.output_multiplier);
     const float softcap = p.final_logit_softcapping;
     const bool need_even_odd = (M == 1);
+    const int n_lm_rows = compute_all_logits ? M : 1;
+    const bool lm_eo = (n_lm_rows == 1);
 
     // A1: embed_tokens lookup + weightless embd_norm
     hip_check(gpu::embd_lookup_norm_bf16(
@@ -1051,6 +1347,9 @@ const float* GlimmerEngine::run_target_forward_body(const int32_t* d_tokens,
         // Capture DFlash-2 tap BEFORE layer's input_layernorm (g385_dflash_target_input_layer).
         // Uses a compute kernel instead of hipMemcpyAsync(D2D) so the 52-layer verify graph
         // remains ONE unbroken compute graph with zero SDMA / L2 split barriers.
+        // For l > 0, the previous layer's fused post_ffn_norm + input_layernorm already wrote
+        // exact BF16 d_hidden_ AND quantized d_xq_/d_xscale_/d_xsum_, so capturing d_hidden_ here
+        // leaves the quantized pre-attn input intact!
         if (draft_ != nullptr && next_tap < df_n_taps_ && l == df_tap_layers_[next_tap]) {
             __hip_bfloat16* tap_dst = d_tap_pool_ + static_cast<std::size_t>(next_tap) * max_m_ * H_;
             const int64_t n_tap = static_cast<int64_t>(M) * H_;
@@ -1061,13 +1360,16 @@ const float* GlimmerEngine::run_target_forward_body(const int32_t* d_tokens,
             ++next_tap;
         }
 
-        // K1: Pre-attention RMSNorm (plus_one = true) + INT8 quant
-        hip_check(gpu::rmsnorm_quant_i8_bf16(
-                      d_hidden_, lv.input_layernorm.data,
-                      d_xq_, need_even_odd ? d_xeven_ : nullptr, need_even_odd ? d_xodd_ : nullptr,
-                      d_xscale_, d_xsum_, M, H_, group_size_, rms_eps, stream_,
-                      lv.input_layernorm.needs_plus_one()),
-                  "K1 attn_norm");
+        // Layer 0 pre-attn RMSNorm (plus_one = true) + INT8 quant; layers 1..L-1 are fused
+        // into the previous layer's post_ffn_norm via post_norm_residual_add_rmsnorm_quant_i8_bf16.
+        if (l == 0) {
+            hip_check(gpu::rmsnorm_quant_i8_bf16(
+                          d_hidden_, lv.input_layernorm.data,
+                          d_xq_, need_even_odd ? d_xeven_ : nullptr, need_even_odd ? d_xodd_ : nullptr,
+                          d_xscale_, d_xsum_, M, H_, group_size_, rms_eps, stream_,
+                          lv.input_layernorm.needs_plus_one()),
+                      "K1 attn_norm");
+        }
 
         // Stacked qkv_gate_proj [8704, 6656]
         linear_fq4_bf16(lv.qkv_gate_proj, d_xq_, d_xeven_, d_xodd_, d_xscale_, d_xsum_, d_qkv_gate_, M);
@@ -1107,21 +1409,22 @@ const float* GlimmerEngine::run_target_forward_body(const int32_t* d_tokens,
         // o_proj [6656, 4096] (padded stride 2176 B)
         linear_fq4_bf16(lv.o_proj, d_xq_, d_xeven_, d_xodd_, d_xscale_, d_xsum_, d_proj_, M);
 
-        // A4: Post-attention RMSNorm (eps=1e-8, plus_one=true) + residual add
-        hip_check(gpu::post_norm_residual_add_bf16(
-                      d_proj_, d_hidden_, lv.post_attention_layernorm.data, d_hidden_,
-                      M, H_, post_eps, lv.post_attention_layernorm.needs_plus_one(), stream_),
-                  "A4 post_attn_norm");
-
-        // K1: Pre-FFN RMSNorm (plus_one = true) + INT8 quant
-        hip_check(gpu::rmsnorm_quant_i8_bf16(
-                      d_hidden_, lv.pre_feedforward_layernorm.data,
+        // Fused A4 + K1: Post-attention RMSNorm (eps=1e-8) + residual add -> BF16 d_hidden_
+        // followed by Pre-FFN RMSNorm (eps=1e-5) + dynamic INT8 quant.
+        hip_check(gpu::post_norm_residual_add_rmsnorm_quant_i8_bf16(
+                      d_proj_, d_hidden_,
+                      lv.post_attention_layernorm.data,
+                      lv.pre_feedforward_layernorm.data,
+                      d_hidden_,
                       d_xq_, need_even_odd ? d_xeven_ : nullptr, need_even_odd ? d_xodd_ : nullptr,
-                      d_xscale_, d_xsum_, M, H_, group_size_, rms_eps, stream_,
-                      lv.pre_feedforward_layernorm.needs_plus_one()),
-                  "K1 ffn_norm");
+                      d_xscale_, d_xsum_, M, H_, group_size_, post_eps, rms_eps,
+                      lv.post_attention_layernorm.needs_plus_one(),
+                      lv.pre_feedforward_layernorm.needs_plus_one(),
+                      stream_),
+                  "A4+K1 post_attn_ffn_norm");
 
-        // mlp.gate_proj & mlp.up_proj [19968, 6656]
+        // FFN: separate K4 (124 VGPR, 227 GB/s at 2000 MHz FCLK) + K2 matches fused speed
+        // while preserving exact BF16 intermediate rounding before SiLU (100% DFlash-2 == M=1 parity).
         linear_fq4_bf16(lv.mlp_gate_proj, d_xq_, d_xeven_, d_xodd_, d_xscale_, d_xsum_, d_gate_, M);
         linear_fq4_bf16(lv.mlp_up_proj,   d_xq_, d_xeven_, d_xodd_, d_xscale_, d_xsum_, d_up_,   M);
 
@@ -1135,45 +1438,69 @@ const float* GlimmerEngine::run_target_forward_body(const int32_t* d_tokens,
         // mlp.down_proj [6656, 19968]
         linear_fq4_bf16(lv.mlp_down_proj, d_xq_, d_xeven_, d_xodd_, d_xscale_, d_xsum_, d_proj_, M);
 
-        // A4: Post-FFN RMSNorm (eps=1e-8, plus_one=true) + residual add
-        hip_check(gpu::post_norm_residual_add_bf16(
-                      d_proj_, d_hidden_, lv.post_feedforward_layernorm.data, d_hidden_,
-                      M, H_, post_eps, lv.post_feedforward_layernorm.needs_plus_one(), stream_),
-                  "A4 post_ffn_norm");
+        // Fused A4 + K1: Post-FFN RMSNorm + residual add fused with next layer's pre-attn norm
+        // (or final_norm on last layer when compute_all_logits || M == 1).
+        if (l + 1 < L_) {
+            const auto& next_lv = target_v_.layers[l + 1];
+            hip_check(gpu::post_norm_residual_add_rmsnorm_quant_i8_bf16(
+                          d_proj_, d_hidden_,
+                          lv.post_feedforward_layernorm.data,
+                          next_lv.input_layernorm.data,
+                          d_hidden_,
+                          d_xq_, need_even_odd ? d_xeven_ : nullptr, need_even_odd ? d_xodd_ : nullptr,
+                          d_xscale_, d_xsum_, M, H_, group_size_, post_eps, rms_eps,
+                          lv.post_feedforward_layernorm.needs_plus_one(),
+                          next_lv.input_layernorm.needs_plus_one(),
+                          stream_),
+                      "A4+K1 post_ffn_next_attn_norm");
+        } else if (compute_all_logits || M == 1) {
+            hip_check(gpu::post_norm_residual_add_rmsnorm_quant_i8_bf16(
+                          d_proj_, d_hidden_,
+                          lv.post_feedforward_layernorm.data,
+                          target_v_.final_norm.data,
+                          d_hidden_,
+                          d_xq_, lm_eo ? d_xeven_ : nullptr, lm_eo ? d_xodd_ : nullptr,
+                          d_xscale_, d_xsum_, M, H_, group_size_, post_eps, rms_eps,
+                          lv.post_feedforward_layernorm.needs_plus_one(),
+                          target_v_.final_norm.needs_plus_one(),
+                          stream_),
+                      "A4+K1 post_ffn_final_norm");
+        } else {
+            hip_check(gpu::post_norm_residual_add_bf16(
+                          d_proj_, d_hidden_, lv.post_feedforward_layernorm.data, d_hidden_,
+                          M, H_, post_eps, lv.post_feedforward_layernorm.needs_plus_one(), stream_),
+                      "A4 post_ffn_norm");
+            hip_check(gpu::rmsnorm_quant_i8_bf16(
+                          d_hidden_ + static_cast<std::size_t>(M - 1) * H_,
+                          target_v_.final_norm.data,
+                          d_xq_, d_xeven_, d_xodd_,
+                          d_xscale_, d_xsum_, 1, H_, group_size_, rms_eps, stream_,
+                          target_v_.final_norm.needs_plus_one()),
+                      "K1 final_norm");
+        }
     }
-
-    // Final norm (plus_one = false) + lm_head (only last row when !compute_all_logits)
-    const int n_lm_rows = compute_all_logits ? M : 1;
-    const __hip_bfloat16* final_in = compute_all_logits
-        ? d_hidden_
-        : (d_hidden_ + static_cast<std::size_t>(M - 1) * H_);
-    const bool lm_eo = (n_lm_rows == 1);
-
-    hip_check(gpu::rmsnorm_quant_i8_bf16(
-                  final_in, target_v_.final_norm.data,
-                  d_xq_, lm_eo ? d_xeven_ : nullptr, lm_eo ? d_xodd_ : nullptr,
-                  d_xscale_, d_xsum_, n_lm_rows, H_, group_size_, rms_eps, stream_,
-                  target_v_.final_norm.needs_plus_one()),
-              "K1 final_norm");
 
     {
         const std::size_t ev = prof ? profile_begin(&stats->lm_head_ms) : 0;
         linear_fq4_f32(target_v_.lm_head, d_xq_, d_xeven_, d_xodd_, d_xscale_, d_xsum_, d_logits_, n_lm_rows);
-        hip_check(gpu::logit_scale_softcap_f32(
-                      d_logits_, d_logits_, static_cast<int64_t>(n_lm_rows) * V_,
-                      out_mul, softcap, stream_),
-                  "A5 logit_scale_softcap");
+        if (apply_logit_softcap) {
+            hip_check(gpu::logit_scale_softcap_f32(
+                          d_logits_, d_logits_, static_cast<int64_t>(n_lm_rows) * V_,
+                          out_mul, softcap, stream_),
+                      "A5 logit_scale_softcap");
+        }
         if (prof) profile_end(ev);
     }
 
     return d_logits_;
 }
 
-const float* GlimmerEngine::forward_target(const int32_t* d_tokens,
-                                           int M,
-                                           int start_pos,
-                                           bool compute_all_logits,
-                                           GenerationStats* stats) {
+const float* GlimmerEngine::forward_target_internal(const int32_t* d_tokens,
+                                                    int M,
+                                                    int start_pos,
+                                                    bool compute_all_logits,
+                                                    bool apply_logit_softcap,
+                                                    GenerationStats* stats) {
     if (M <= 0 || M > max_m_) throw std::invalid_argument("forward_target: invalid M");
     if (compute_all_logits && M > max_logit_rows_) {
         throw std::invalid_argument("forward_target: compute_all_logits with M > max_logit_rows_");
@@ -1182,37 +1509,59 @@ const float* GlimmerEngine::forward_target(const int32_t* d_tokens,
         throw std::runtime_error("Context length exceeded max_ctx=" + std::to_string(cfg_.max_ctx));
     }
 
-    // Use consistent split counts for M == df_block_size_ so hipGraph == --no-graph bit-exact!
+    // Use consistent split counts for verify & M=1 shapes so hipGraph == --no-graph bit-exact!
     const bool is_verify_shape = (draft_ != nullptr && df_block_size_ >= 2 &&
                                   M == df_block_size_ && compute_all_logits);
-    const int forced_swa = is_verify_shape ? verify_swa_splits_ : 0;
-    const int forced_glob = is_verify_shape ? verify_glob_splits_ : 0;
+    const bool is_m1_shape = (M == 1 && compute_all_logits);
+    const int forced_swa = is_verify_shape ? verify_swa_splits_ : (is_m1_shape ? m1_swa_splits_ : 0);
+    const int forced_glob = is_verify_shape ? verify_glob_splits_ : (is_m1_shape ? m1_glob_splits_ : 0);
 
-    if (is_verify_shape && cfg_.use_hip_graph && !cfg_.profile && d_tokens == d_tokens_) {
+    if ((is_verify_shape || is_m1_shape) && cfg_.use_hip_graph && !cfg_.profile && d_tokens == d_tokens_) {
         DecodeGraphState* h_gs = h_graph_state_[graph_state_slot_];
         graph_state_slot_ ^= 1;
         h_gs->start_pos = start_pos;
         hip_check(hipMemcpyAsync(d_graph_state_, h_gs, sizeof(DecodeGraphState),
                                  hipMemcpyHostToDevice, stream_),
-                  "H2D verify graph state");
-        if (!verify_graph_exec_) {
-            StreamCaptureGuard guard(stream_, "verify begin capture");
-            (void)run_target_forward_body(d_tokens_, df_block_size_, 0, &d_graph_state_->start_pos,
-                                          true, verify_swa_splits_, verify_glob_splits_, nullptr);
-            hipGraph_t graph = guard.finish("verify end capture");
-            hipError_t err = hipGraphInstantiate(&verify_graph_exec_, graph, nullptr, nullptr, 0);
+                  is_verify_shape ? "H2D verify graph state" : "H2D m1 graph state");
+
+        hipGraphExec_t& g_exec = is_verify_shape ? verify_graph_exec_ : decode_m1_graph_exec_;
+        if (!g_exec) {
+            StreamCaptureGuard guard(stream_, is_verify_shape ? "verify begin capture" : "m1 begin capture");
+            (void)run_target_forward_body(d_tokens_, M, 0, &d_graph_state_->start_pos,
+                                          true, false, forced_swa, forced_glob, nullptr);
+            hipGraph_t graph = guard.finish(is_verify_shape ? "verify end capture" : "m1 end capture");
+            hipError_t err = hipGraphInstantiate(&g_exec, graph, nullptr, nullptr, 0);
             (void)hipGraphDestroy(graph);
-            hip_check(err, "verify graph instantiate");
+            hip_check(err, is_verify_shape ? "verify graph instantiate" : "m1 graph instantiate");
         }
-        hip_check(hipGraphLaunch(verify_graph_exec_, stream_), "verify graph launch");
+        hip_check(hipGraphLaunch(g_exec, stream_),
+                  is_verify_shape ? "verify graph launch" : "m1 graph launch");
+        if (apply_logit_softcap) {
+            const auto& p = target_.params();
+            hip_check(gpu::logit_scale_softcap_f32(
+                          d_logits_, d_logits_, static_cast<int64_t>(M) * V_,
+                          static_cast<float>(p.output_multiplier),
+                          p.final_logit_softcapping, stream_),
+                      "A5 logit_scale_softcap (post-graph)");
+        }
         cur_pos_ = start_pos + M;
         return d_logits_;
     }
 
     const float* res = run_target_forward_body(
-        d_tokens, M, start_pos, nullptr, compute_all_logits, forced_swa, forced_glob, stats);
+        d_tokens, M, start_pos, nullptr, compute_all_logits, apply_logit_softcap,
+        forced_swa, forced_glob, stats);
     cur_pos_ = start_pos + M;
     return res;
+}
+
+const float* GlimmerEngine::forward_target(const int32_t* d_tokens,
+                                           int M,
+                                           int start_pos,
+                                           bool compute_all_logits,
+                                           GenerationStats* stats) {
+    return forward_target_internal(d_tokens, M, start_pos, compute_all_logits,
+                                   /*apply_logit_softcap=*/true, stats);
 }
 
 // -----------------------------------------------------------------------------
@@ -1378,13 +1727,10 @@ void GlimmerEngine::run_draft_body(int32_t anchor_token,
         d_df_hidden_, draft_v_.final_norm.data, d_df_norm_, H_, rms_eps, false);
     hip_check(hipGetLastError(), "df final_norm");
 
-    linear_fq4_w4a16_f32(target_v_.lm_head, d_df_norm_, d_df_logits_, B);
-
-    if (df_out_mul != 1.0f || df_softcap > 0.0f) {
-        hip_check(gpu::logit_scale_softcap_f32(
-                      d_df_logits_, d_df_logits_, static_cast<int64_t>(B) * V_,
-                      df_out_mul, df_softcap, stream_),
-                  "A5 df logit_scale_softcap");
+    // Selector only reads positions 1..B-1 (row 0 is never read): run M=B-1 with fused softcap!
+    if (B > 1) {
+        linear_fq4_w4a16_f32(target_v_.lm_head, d_df_norm_ + H_, d_df_logits_ + V_,
+                             B - 1, df_out_mul, df_softcap);
     }
 
     // D4: Selector lattice (keep greedy walk outside graph so one graph serves greedy & stochastic!)
@@ -1588,6 +1934,57 @@ void GlimmerEngine::compute_target_probs(const float* h_logits,
     }
 }
 
+void GlimmerEngine::compute_target_probs_from_topk(const TopKEntry* topk,
+                                                   int k,
+                                                   const SamplingParams& sp,
+                                                   std::vector<double>& probs_out,
+                                                   std::vector<int32_t>& keep_idx_out) {
+    probs_out.clear();
+    keep_idx_out.clear();
+    probs_out.reserve(k);
+    keep_idx_out.reserve(k);
+    for (int i = 0; i < k; ++i) {
+        if (topk[i].id < 0 || topk[i].id >= V_ || !std::isfinite(topk[i].logit)) continue;
+        keep_idx_out.push_back(topk[i].id);
+        probs_out.push_back(static_cast<double>(topk[i].logit));
+    }
+    if (keep_idx_out.empty()) {
+        keep_idx_out.push_back(0);
+        probs_out.push_back(1.0);
+        return;
+    }
+    const double inv_t = 1.0 / static_cast<double>(sp.temperature);
+    const double max_l = probs_out[0];
+    double sum = 0.0;
+    for (double& pr : probs_out) {
+        const double e = std::exp((pr - max_l) * inv_t);
+        pr = e;
+        sum += e;
+    }
+    const double inv_s = 1.0 / sum;
+    for (double& pr : probs_out) pr *= inv_s;
+
+    if (sp.top_p < 1.0f) {
+        const double target_p = std::max(0.0, static_cast<double>(sp.top_p));
+        double cdf = 0.0;
+        std::size_t n_keep = probs_out.size();
+        for (std::size_t i = 0; i < probs_out.size(); ++i) {
+            cdf += probs_out[i];
+            if (cdf >= target_p) {
+                n_keep = i + 1;
+                break;
+            }
+        }
+        n_keep = std::max<std::size_t>(1, n_keep);
+        probs_out.resize(n_keep);
+        keep_idx_out.resize(n_keep);
+        double ren = 0.0;
+        for (double pr : probs_out) ren += pr;
+        const double inv_r = 1.0 / ren;
+        for (double& pr : probs_out) pr *= inv_r;
+    }
+}
+
 int32_t GlimmerEngine::sample_from_probs(const std::vector<double>& probs,
                                          const std::vector<int32_t>& keep_idx,
                                          uint64_t& rng) {
@@ -1648,6 +2045,11 @@ std::vector<int32_t> GlimmerEngine::generate(const std::vector<int32_t>& prompt_
 
     const bool greedy = (sp.temperature <= 0.0f);
     const bool use_df = has_dflash2() && (df_block_size_ >= 2);
+    const float out_mul = static_cast<float>(target_.params().output_multiplier);
+    const float softcap = target_.params().final_logit_softcapping;
+    const bool greedy_skip_softcap = (out_mul > 0.0f && softcap >= 0.0f);
+    const bool use_gpu_topk = (!greedy && sp.top_k > 0 && sp.top_k <= kMaxGpuTopK && sp.top_k <= V_);
+    const bool skip_softcap_in_fwd = (greedy && greedy_skip_softcap) || use_gpu_topk;
 
     // 1. Chunked Prefill
     const auto t_pf0 = std::chrono::steady_clock::now();
@@ -1661,7 +2063,9 @@ std::vector<int32_t> GlimmerEngine::generate(const std::vector<int32_t>& prompt_
                                  static_cast<std::size_t>(chunk) * sizeof(int32_t),
                                  hipMemcpyHostToDevice, stream_),
                   "H2D prefill chunk");
-        last_logits = forward_target(d_tokens_, chunk, pos, /*compute_all_logits=*/false, stats);
+        const bool apply_sc = is_last_chunk ? !skip_softcap_in_fwd : false;
+        last_logits = forward_target_internal(d_tokens_, chunk, pos,
+                                              /*compute_all_logits=*/false, apply_sc, stats);
         if (use_df) {
             inject_dflash2_context(pos, chunk, stats);
         }
@@ -1670,6 +2074,8 @@ std::vector<int32_t> GlimmerEngine::generate(const std::vector<int32_t>& prompt_
     }
 
     int32_t next_tok = 0;
+    std::vector<double> target_probs;
+    std::vector<int32_t> target_keep;
     if (greedy) {
         argmax_f32_rows_kernel<<<1, 256, 0, stream_>>>(last_logits, d_argmax_, V_);
         hip_check(hipGetLastError(), "argmax prefill");
@@ -1678,6 +2084,17 @@ std::vector<int32_t> GlimmerEngine::generate(const std::vector<int32_t>& prompt_
                   "D2H argmax prefill");
         hip_check(hipStreamSynchronize(stream_), "prefill sync");
         next_tok = h_argmax_[0];
+    } else if (use_gpu_topk) {
+        hip_check(extract_topk_softcap_rows(last_logits, d_topk_out_, 1, V_, sp.top_k,
+                                            out_mul, softcap, d_topk_chunks_, stream_),
+                  "extract_topk prefill");
+        hip_check(hipMemcpyAsync(h_topk_out_, d_topk_out_,
+                                 static_cast<std::size_t>(sp.top_k) * sizeof(TopKEntry),
+                                 hipMemcpyDeviceToHost, stream_),
+                  "D2H topk prefill");
+        hip_check(hipStreamSynchronize(stream_), "prefill sync");
+        compute_target_probs_from_topk(h_topk_out_, sp.top_k, sp, target_probs, target_keep);
+        next_tok = sample_from_probs(target_probs, target_keep, rng_state_);
     } else {
         hip_check(hipMemcpyAsync(h_logits_.data(), last_logits, static_cast<std::size_t>(V_) * sizeof(float),
                                  hipMemcpyDeviceToHost, stream_),
@@ -1701,8 +2118,6 @@ std::vector<int32_t> GlimmerEngine::generate(const std::vector<int32_t>& prompt_
     int32_t anchor = next_tok;
     std::vector<int32_t> draft_ids;
     std::vector<std::vector<CandidateDistEntry>> draft_q;
-    std::vector<double> target_probs;
-    std::vector<int32_t> target_keep;
 
     while (static_cast<int>(generated.size()) < max_new_tokens && pos < cfg_.max_ctx) {
         if (use_df && pos + df_block_size_ <= cfg_.max_ctx) {
@@ -1712,7 +2127,7 @@ std::vector<int32_t> GlimmerEngine::generate(const std::vector<int32_t>& prompt_
             const int clamped_ctx = std::min(pos, df_swa_window_);
 
             if (greedy) {
-                // Fast deterministic greedy draft + verify
+                // Fast deterministic greedy draft + verify (skips monotonic softcap!)
                 draft_dflash2_block(anchor, pos, pos, draft_ids, stats);
                 if (stats) stats->total_drafted += n_draft;
 
@@ -1725,7 +2140,9 @@ std::vector<int32_t> GlimmerEngine::generate(const std::vector<int32_t>& prompt_
 
                 const bool prof = cfg_.profile && stats != nullptr;
                 const std::size_t vev = prof ? profile_begin(&stats->target_verify_ms) : 0;
-                const float* v_logits = forward_target(d_tokens_, B, pos, /*compute_all_logits=*/true, stats);
+                const float* v_logits = forward_target_internal(
+                    d_tokens_, B, pos, /*compute_all_logits=*/true,
+                    /*apply_logit_softcap=*/!greedy_skip_softcap, stats);
                 argmax_f32_rows_kernel<<<B, 256, 0, stream_>>>(v_logits, d_argmax_, V_);
                 hip_check(hipGetLastError(), "argmax verify");
                 hip_check(hipMemcpyAsync(h_argmax_, d_argmax_,
@@ -1780,7 +2197,7 @@ std::vector<int32_t> GlimmerEngine::generate(const std::vector<int32_t>& prompt_
                 if (stopped) break;
             } else {
                 // Lossless stochastic speculative decoding (llama.cpp speculative.cpp:1778-1841)
-                if (!h_verify_logits_) {
+                if (!use_gpu_topk && !h_verify_logits_) {
                     h_verify_logits_ = hip_alloc_pinned<float>(
                         static_cast<std::size_t>(B) * V_, "h_verify_logits");
                 }
@@ -1870,7 +2287,7 @@ std::vector<int32_t> GlimmerEngine::generate(const std::vector<int32_t>& prompt_
                 }
                 if (stats) stats->total_drafted += n_draft;
 
-                // Target verify forward (M = B, full logits copied to pinned buffer)
+                // Target verify forward (M = B): GPU top-k (8 KB D2H) or full-vocab fallback (12.9 MB D2H)
                 h_verify_ids_[0] = anchor;
                 for (int i = 0; i < n_draft; ++i) h_verify_ids_[i + 1] = draft_ids[i];
                 hip_check(hipMemcpyAsync(d_tokens_, h_verify_ids_,
@@ -1879,11 +2296,23 @@ std::vector<int32_t> GlimmerEngine::generate(const std::vector<int32_t>& prompt_
                           "H2D verify block (stoch)");
 
                 const std::size_t vev = prof ? profile_begin(&stats->target_verify_ms) : 0;
-                const float* v_logits = forward_target(d_tokens_, B, pos, /*compute_all_logits=*/true, stats);
-                hip_check(hipMemcpyAsync(h_verify_logits_, v_logits,
-                                         static_cast<std::size_t>(B) * V_ * sizeof(float),
-                                         hipMemcpyDeviceToHost, stream_),
-                          "D2H verify logits");
+                const float* v_logits = forward_target_internal(
+                    d_tokens_, B, pos, /*compute_all_logits=*/true,
+                    /*apply_logit_softcap=*/!use_gpu_topk, stats);
+                if (use_gpu_topk) {
+                    hip_check(extract_topk_softcap_rows(v_logits, d_topk_out_, B, V_, sp.top_k,
+                                                        out_mul, softcap, d_topk_chunks_, stream_),
+                              "extract_topk verify");
+                    hip_check(hipMemcpyAsync(h_topk_out_, d_topk_out_,
+                                             static_cast<std::size_t>(B) * sp.top_k * sizeof(TopKEntry),
+                                             hipMemcpyDeviceToHost, stream_),
+                              "D2H verify topk");
+                } else {
+                    hip_check(hipMemcpyAsync(h_verify_logits_, v_logits,
+                                             static_cast<std::size_t>(B) * V_ * sizeof(float),
+                                             hipMemcpyDeviceToHost, stream_),
+                              "D2H verify logits");
+                }
                 if (prof) profile_end(vev);
                 hip_check(hipStreamSynchronize(stream_), "verify stoch sync");
                 if (prof) flush_profile_events();
@@ -1896,8 +2325,14 @@ std::vector<int32_t> GlimmerEngine::generate(const std::vector<int32_t>& prompt_
                 int32_t new_anchor = anchor;
 
                 for (int i = 0; i < n_draft; ++i) {
-                    const float* row_l = h_verify_logits_ + static_cast<std::size_t>(i) * V_;
-                    compute_target_probs(row_l, sp, target_probs, target_keep);
+                    if (use_gpu_topk) {
+                        compute_target_probs_from_topk(
+                            h_topk_out_ + static_cast<std::size_t>(i) * sp.top_k,
+                            sp.top_k, sp, target_probs, target_keep);
+                    } else {
+                        const float* row_l = h_verify_logits_ + static_cast<std::size_t>(i) * V_;
+                        compute_target_probs(row_l, sp, target_probs, target_keep);
+                    }
 
                     const int32_t d_tok = draft_ids[i];
                     double p_d = 0.0;
@@ -1964,8 +2399,14 @@ std::vector<int32_t> GlimmerEngine::generate(const std::vector<int32_t>& prompt_
                 }
 
                 if (!stopped && n_accepted == n_draft) {
-                    const float* bonus_l = h_verify_logits_ + static_cast<std::size_t>(B - 1) * V_;
-                    compute_target_probs(bonus_l, sp, target_probs, target_keep);
+                    if (use_gpu_topk) {
+                        compute_target_probs_from_topk(
+                            h_topk_out_ + static_cast<std::size_t>(B - 1) * sp.top_k,
+                            sp.top_k, sp, target_probs, target_keep);
+                    } else {
+                        const float* bonus_l = h_verify_logits_ + static_cast<std::size_t>(B - 1) * V_;
+                        compute_target_probs(bonus_l, sp, target_probs, target_keep);
+                    }
                     const int32_t bonus = sample_from_probs(target_probs, target_keep, rng_state_);
                     generated.push_back(bonus);
                     if (stats) { stats->generated_tokens++; stats->decode_tokens++; }
@@ -1987,10 +2428,13 @@ std::vector<int32_t> GlimmerEngine::generate(const std::vector<int32_t>& prompt_
                 if (stopped) break;
             }
         } else {
-            // Unassisted M=1 target decode step
-            hip_check(hipMemcpyAsync(d_tokens_, &anchor, sizeof(int32_t), hipMemcpyHostToDevice, stream_),
+            // Unassisted M=1 target decode step (hipGraph-captured when use_hip_graph && !profile!)
+            *h_m1_tok_ = anchor;
+            hip_check(hipMemcpyAsync(d_tokens_, h_m1_tok_, sizeof(int32_t), hipMemcpyHostToDevice, stream_),
                       "H2D decode tok");
-            const float* d_log = forward_target(d_tokens_, 1, pos, /*compute_all_logits=*/true, stats);
+            const float* d_log = forward_target_internal(
+                d_tokens_, 1, pos, /*compute_all_logits=*/true,
+                /*apply_logit_softcap=*/!skip_softcap_in_fwd, stats);
             int32_t emitted = 0;
             if (greedy) {
                 argmax_f32_rows_kernel<<<1, 256, 0, stream_>>>(d_log, d_argmax_, V_);
@@ -2000,6 +2444,17 @@ std::vector<int32_t> GlimmerEngine::generate(const std::vector<int32_t>& prompt_
                           "D2H argmax decode");
                 hip_check(hipStreamSynchronize(stream_), "decode sync");
                 emitted = h_argmax_[0];
+            } else if (use_gpu_topk) {
+                hip_check(extract_topk_softcap_rows(d_log, d_topk_out_, 1, V_, sp.top_k,
+                                                    out_mul, softcap, d_topk_chunks_, stream_),
+                          "extract_topk decode");
+                hip_check(hipMemcpyAsync(h_topk_out_, d_topk_out_,
+                                         static_cast<std::size_t>(sp.top_k) * sizeof(TopKEntry),
+                                         hipMemcpyDeviceToHost, stream_),
+                          "D2H topk decode");
+                hip_check(hipStreamSynchronize(stream_), "decode sync");
+                compute_target_probs_from_topk(h_topk_out_, sp.top_k, sp, target_probs, target_keep);
+                emitted = sample_from_probs(target_probs, target_keep, rng_state_);
             } else {
                 hip_check(hipMemcpyAsync(h_logits_.data(), d_log, static_cast<std::size_t>(V_) * sizeof(float),
                                          hipMemcpyDeviceToHost, stream_),

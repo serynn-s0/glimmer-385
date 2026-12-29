@@ -20,7 +20,8 @@ inline void check_hip(hipError_t e, const char* what) {
     }
 }
 
-bool run_case(int M, int N, int K, int gs, int stride_bytes, int split_k, bool out_f32, std::mt19937& rng) {
+bool run_case(int M, int N, int K, int gs, int stride_bytes, int split_k, bool out_f32, std::mt19937& rng,
+              float out_mul = 1.0f, float softcap = 0.0f) {
     const int min_stride = K / 2;
     const int stride = (stride_bytes > 0) ? stride_bytes : min_stride;
     const int n_groups = K / gs;
@@ -64,7 +65,12 @@ bool run_case(int M, int N, int K, int gs, int stride_bytes, int split_k, bool o
                 const double xv = static_cast<double>(__bfloat162float(h_x[static_cast<size_t>(m) * K + k]));
                 acc += xv * w;
             }
-            ref[static_cast<size_t>(m) * N + n] = acc;
+            double v = acc;
+            if (out_f32 && (out_mul != 1.0f || softcap > 0.0f)) {
+                v *= static_cast<double>(out_mul);
+                if (softcap > 0.0f) v = static_cast<double>(softcap) * std::tanh(v / static_cast<double>(softcap));
+            }
+            ref[static_cast<size_t>(m) * N + n] = v;
         }
     }
 
@@ -95,7 +101,8 @@ bool run_case(int M, int N, int K, int gs, int stride_bytes, int split_k, bool o
     if (out_f32) {
         check_hip(hipMalloc(&d_y_f, static_cast<size_t>(M) * N * sizeof(float)), "malloc yf");
         check_hip(glimmer385::gpu::gemm_fq4_w4a16_f32(
-                      d_wp, d_ws, d_wo, d_x, d_y_f, M, N, K, gs, nullptr, stride_bytes, split_k, d_sk, sk_bytes),
+                      d_wp, d_ws, d_wo, d_x, d_y_f, M, N, K, gs, nullptr, stride_bytes, split_k, d_sk, sk_bytes,
+                      out_mul, softcap),
                   "gemm_fq4_w4a16_f32");
         check_hip(hipDeviceSynchronize(), "sync");
         std::vector<float> h_y(static_cast<size_t>(M) * N);
@@ -130,9 +137,9 @@ bool run_case(int M, int N, int K, int gs, int stride_bytes, int split_k, bool o
     if (d_sk) (void)hipFree(d_sk);
 
     const bool ok = (max_abs <= tol_abs && max_rel <= tol_rel);
-    std::printf("[%s] W4A16 %s M=%d N=%d K=%d gs=%d stride=%d sk=%d | max_abs=%.4e max_rel=%.4e\n",
+    std::printf("[%s] W4A16 %s M=%d N=%d K=%d gs=%d stride=%d sk=%d mul=%.3f cap=%.1f | max_abs=%.4e max_rel=%.4e\n",
                 ok ? "PASS" : "FAIL", out_f32 ? "F32 " : "BF16",
-                M, N, K, gs, stride, split_k, max_abs, max_rel);
+                M, N, K, gs, stride, split_k, out_mul, softcap, max_abs, max_rel);
     return ok;
 }
 
@@ -159,6 +166,13 @@ int main() {
     all_ok &= run_case(32, 64,  96,   32,  0,    0, false, rng);  // M > 16, K % 64 == 32 (OOB scale/offset guard)
     all_ok &= run_case(16, 20,  128,  32,  0,    1, false, rng);  // N % 16 != 0, gs=32 (uniform __shfl)
     all_ok &= run_case(16, 20,  128,  64,  0,    1, true,  rng);  // N % 16 != 0, gs=64 (uniform __shfl)
+    // Pass 2: M=15 lm_head + fused out_mul & softcap
+    constexpr float kOutMul = 0.19611613513818404f;
+    all_ok &= run_case(15, 256, 1024, 256, 0,    1, true,  rng, kOutMul, 20.0f);
+    all_ok &= run_case(15, 133, 512,  256, 0,    1, true,  rng, 0.5f,    0.0f);
+    all_ok &= run_case(16, 256, 1024, 256, 0,    1, true,  rng, kOutMul, 20.0f);
+    all_ok &= run_case(16, 256, 1024, 256, 0,    2, true,  rng, kOutMul, 20.0f);
+    all_ok &= run_case(1,  256, 1024, 256, 0,    1, true,  rng, kOutMul, 20.0f);
     if (!all_ok) return 1;
     std::printf("ALL W4A16 KERNEL TESTS PASSED!\n");
     return 0;

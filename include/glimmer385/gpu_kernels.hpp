@@ -75,6 +75,36 @@ hipError_t rmsnorm_quant_i8_f32(
     bool plus_one = true);
 
 // -----------------------------------------------------------------------------
+// Fused A4 + K1: Post-norm (post_eps) + residual add -> hidden_out (BF16)
+//                followed by Pre-norm (pre_eps) + dynamic per-token INT8 quant.
+//
+// Aliasing: hidden_out MAY alias residual in-place (UB-free; no __restrict__).
+// Numerics: intermediate hidden state is rounded to BF16 before pre-norm so
+//           hidden_out, x_scale, x_q/x_even/x_odd, and x_sum match running
+//           post_norm_residual_add_bf16 followed by rmsnorm_quant_i8_bf16.
+// Requirements: group_size in {32, 64, 256}, H > 0, H % group_size == 0.
+// -----------------------------------------------------------------------------
+hipError_t post_norm_residual_add_rmsnorm_quant_i8_bf16(
+    const __hip_bfloat16* proj,
+    const __hip_bfloat16* residual,
+    const __hip_bfloat16* w_post,
+    const __hip_bfloat16* w_pre,
+    __hip_bfloat16* hidden_out,
+    int8_t* x_q,
+    int8_t* x_even,
+    int8_t* x_odd,
+    __half* x_scale,
+    int32_t* x_sum,
+    int M,
+    int H,
+    int group_size,
+    float post_eps,
+    float pre_eps,
+    bool post_plus_one = true,
+    bool pre_plus_one = true,
+    hipStream_t stream = nullptr);
+
+// -----------------------------------------------------------------------------
 // K2: Fused SwiGLU (silu(gate) * up in FP32) + dynamic per-token INT8 quant
 //     + group-size x_sum (+ optional de-interleaved x_even/x_odd for M=1 GEMV).
 // -----------------------------------------------------------------------------
@@ -242,6 +272,50 @@ hipError_t gemm_fq4_w4a8_m16_splitk_f32(
     size_t workspace_bytes,
     hipStream_t stream = nullptr,
     int packed_row_stride_bytes = 0);
+
+// -----------------------------------------------------------------------------
+// Fused K4 M<=16 gate_proj + up_proj + SwiGLU (silu(gate)*up in FP32) -> BF16.
+// Reads x_q ONCE per BK=256 tile for both W_gate and W_up, halves BF16 output
+// writes, and optionally tracks per-row absmax of the BF16-rounded output into
+// row_amax[M] (must be zero-initialized before first call; quant_i8_from_bf16_amax
+// resets row_amax[m] = 0.0f for zero-memset reuse).
+// Requirements: 1 <= M <= 16, group_size == 256, K % 256 == 0.
+// -----------------------------------------------------------------------------
+hipError_t gemm_fq4_w4a8_m16_gate_up_swiglu_bf16(
+    const uint8_t* Wg_packed,
+    const __half* Wg_scale,
+    const __half* Wg_offset,
+    const uint8_t* Wu_packed,
+    const __half* Wu_scale,
+    const __half* Wu_offset,
+    const int8_t* x_q,
+    const __half* x_scale,
+    const int32_t* x_sum,
+    __hip_bfloat16* d_swiglu,
+    float* row_amax,
+    int M,
+    int N,
+    int K,
+    int group_size,
+    hipStream_t stream = nullptr,
+    int wg_row_stride_bytes = 0,
+    int wu_row_stride_bytes = 0);
+
+// Single-pass dynamic symmetric INT8 quantization from BF16 + precomputed per-row
+// absmax. Reads row_amax[m] and resets it to 0.0f after computing x_scale[m].
+// Requirements: M > 0, K > 0, group_size in {32, 64, 256}, K % group_size == 0.
+hipError_t quant_i8_from_bf16_amax(
+    const __hip_bfloat16* x,
+    float* row_amax,
+    int8_t* x_q,
+    int8_t* x_even,
+    int8_t* x_odd,
+    __half* x_scale,
+    int32_t* x_sum,
+    int M,
+    int K,
+    int group_size,
+    hipStream_t stream = nullptr);
 
 // -----------------------------------------------------------------------------
 // K5: Prefill M>=16..1024+ fractional_q4 W4A8 tiled GEMM
