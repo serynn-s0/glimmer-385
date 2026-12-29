@@ -98,21 +98,33 @@ def add_common_engine_args(parser: argparse.ArgumentParser, default_ctx: int) ->
                    help="Global NoPE KV cache format: fq4 (default) or q8")
     g.add_argument("--prefill-chunk", type=int, default=0,
                    help="Prefill chunk size 1..2048 (default: auto: 512 GPU / 1024 Hybrid NPU)")
-    g.add_argument("--no-dflash", action="store_true", help="Disable DFlash-2 speculative decoding")
+    g.add_argument("--no-dflash", action="store_true", help="Disable DFlash-2 speculative decoding (default: enabled)")
     g.add_argument("--no-graph", action="store_true", help="Disable hipGraph capture")
-    g.add_argument("--mmap", action="store_true", help="Use MMAP_READONLY instead of HSA SHARED_POOL")
-    g.add_argument("--npu", "--npu-prefill", dest="npu_prefill", action="store_true",
-                   help="Enable zero-copy Hybrid GPU+NPU prefill (best under ~40 W sustained power)")
+    g.add_argument("--mmap", action="store_true", help="Use MMAP_READONLY instead of HSA SHARED_POOL (disables NPU prefill)")
+    g.add_argument("--npu", "--npu-prefill", dest="npu_prefill", action="store_true", default=None,
+                   help="Enable zero-copy Hybrid GPU+NPU prefill (default: on)")
+    g.add_argument("--no-npu", "--no-npu-prefill", dest="npu_prefill", action="store_false",
+                   help="Disable Hybrid GPU+NPU prefill (GPU-only prefill)")
     g.add_argument("--npu-kernels", default=None, help="Directory containing compiled aie2p NPU kernels")
     g.add_argument("--npu-m-tile", type=int, choices=(128, 256), default=0, help="NPU M-tile variant (128 or 256)")
     g.add_argument("--npu-shapes", choices=("mlp", "all"), default="mlp", help="NPU offloaded shapes (default: mlp)")
     g.add_argument("--npu-split", type=int, default=0, help="Override NPU rows per hybrid GEMM (0 = auto)")
 
 
+def normalize_reasoning(val: str) -> str:
+    return {"off": "none", "minimal": "low", "max": "xhigh"}.get(val, val)
+
+
 def build_engine_flags(args: argparse.Namespace) -> list[str]:
     model_p = resolve_asset(args.model, TARGET_FILENAME, args.model_dir, required=True)
     tok_p = resolve_asset(args.tokenizer, TOKENIZER_FILENAME, args.model_dir, required=True)
     draft_p = None if args.no_dflash else resolve_asset(args.draft, DRAFT_FILENAME, args.model_dir, required=False)
+    if not args.no_dflash and draft_p is None:
+        print(
+            f"[glimmer-385] WARNING: DFlash-2 drafter '{DRAFT_FILENAME}' not found; running unassisted. "
+            f"Download with `glimmer-385 download` or pass --draft.",
+            file=sys.stderr,
+        )
 
     flags = [
         "--model", str(model_p),
@@ -130,8 +142,13 @@ def build_engine_flags(args: argparse.Namespace) -> list[str]:
         flags.append("--mmap")
     if args.prefill_chunk > 0:
         flags += ["--prefill-chunk", str(args.prefill_chunk)]
-    if args.npu_prefill:
-        flags.append("--npu-prefill")
+
+    # NPU prefill is ON by default (unless --no-npu or --mmap).
+    if args.npu_prefill is False:
+        flags.append("--no-npu-prefill")
+    else:
+        if args.npu_prefill is True:
+            flags.append("--npu-prefill")
         kdir = args.npu_kernels
         if not kdir:
             default_kdir = repo_root() / "build" / "npu_kernels"
@@ -167,10 +184,11 @@ def cmd_run(args: argparse.Namespace) -> int:
     ]
     if not args.raw:
         cmd.append("--chat")
+        cmd += ["--reasoning-effort", normalize_reasoning(args.reasoning)]
     if args.system:
         cmd += ["--system", args.system]
-    if args.reasoning:
-        cmd += ["--reasoning-effort", args.reasoning]
+    if args.raw_tags:
+        cmd.append("--raw-tags")
     if args.no_bos:
         cmd.append("--no-bos")
     if args.profile:
@@ -186,6 +204,10 @@ def cmd_serve(args: argparse.Namespace) -> int:
     cmd = [str(srv_bin)] + build_engine_flags(args) + [
         "--host", args.host,
         "--port", str(args.port),
+        "--reasoning-effort", normalize_reasoning(args.reasoning),
+        "--temp", str(args.temp),
+        "--top-p", str(args.top_p),
+        "--top-k", str(args.top_k),
     ]
     os.execv(str(srv_bin), cmd)
     return 0
@@ -279,11 +301,21 @@ def cmd_pi(args: argparse.Namespace, extra_pi_args: list[str]) -> int:
     max_out = min(args.max_tokens, max(256, args.ctx // 2))
     update_pi_models_json(agent_dir, base_url, args.ctx, max_out)
 
-    srv_cmd = [str(srv_bin)] + build_engine_flags(args) + ["--host", host, "--port", str(port)]
+    srv_cmd = [str(srv_bin)] + build_engine_flags(args) + [
+        "--host", host,
+        "--port", str(port),
+        "--reasoning-effort", normalize_reasoning(args.thinking),
+    ]
     log_path = Path(args.server_log).expanduser() if args.server_log else Path(f"/tmp/glimmer-385-server-{port}.log")
     log_file = open(log_path, "wb")
 
-    print(f"[glimmer-385] Starting local server on {base_url} (ctx={args.ctx}, kv={args.kv_format}, log={log_path})...", file=sys.stderr)
+    npu_label = "off" if (args.npu_prefill is False or args.mmap) else "on"
+    dflash_label = "off" if args.no_dflash else "on"
+    print(
+        f"[glimmer-385] Starting local server on {base_url} "
+        f"(dflash2={dflash_label}, npu_prefill={npu_label}, thinking={args.thinking}, ctx={args.ctx}, kv={args.kv_format}, log={log_path})...",
+        file=sys.stderr,
+    )
     srv_proc = subprocess.Popen(srv_cmd, stdout=log_file, stderr=subprocess.STDOUT, start_new_session=True)
 
     def shutdown_server() -> None:
@@ -313,16 +345,15 @@ def cmd_pi(args: argparse.Namespace, extra_pi_args: list[str]) -> int:
             "--provider", "glimmer-385",
             "--model", MODEL_ID,
             "--agent-dir", str(agent_dir),
+            "--thinking", args.thinking,
         ]
-        if args.thinking:
-            pi_cmd += ["--thinking", args.thinking]
         if args.no_tools:
             pi_cmd.append("--no-tools")
         if extra_pi_args and extra_pi_args[0] == "--":
             extra_pi_args = extra_pi_args[1:]
         pi_cmd += extra_pi_args
 
-        print(f"[glimmer-385] Ready — launching pi ({MODEL_ID}, ctx={args.ctx})", file=sys.stderr)
+        print(f"[glimmer-385] Ready — launching pi ({MODEL_ID}, thinking={args.thinking}, ctx={args.ctx})", file=sys.stderr)
         return subprocess.call(pi_cmd)
     finally:
         shutdown_server()
@@ -397,9 +428,9 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=(
             "Examples:\n"
             "  glimmer-385 \"Explain RDNA 3.5 wave32 WMMA in 3 bullets.\"\n"
-            "  glimmer-385 run --ctx 16384 --reasoning low --temp 0 \"Write Dijkstra in Python.\"\n"
+            "  glimmer-385 run --ctx 16384 --reasoning xhigh --temp 0 \"Write Dijkstra in Python.\"\n"
             "  glimmer-385 serve --ctx 16384 --port 8080\n"
-            "  glimmer-385 pi --ctx 16384 --thinking low\n"
+            "  glimmer-385 pi\n"
             "  glimmer-385 download\n"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -408,19 +439,20 @@ def build_parser() -> argparse.ArgumentParser:
 
     # run
     p_run = sub.add_parser("run", help="Run a one-shot prompt via glimmer-cli (default if omitted)")
-    add_common_engine_args(p_run, default_ctx=8192)
+    add_common_engine_args(p_run, default_ctx=16384)
     g_gen = p_run.add_argument_group("generation options")
-    g_gen.add_argument("--max-tokens", type=int, default=1024, help="Max new tokens to generate (default: 1024)")
+    g_gen.add_argument("--max-tokens", type=int, default=4096, help="Max new tokens to generate (default: 4096)")
     g_gen.add_argument("--temp", type=float, default=1.0, help="Sampling temperature, 0 = greedy (default: 1.0)")
     g_gen.add_argument("--top-p", type=float, default=0.95, help="Nucleus top-p (default: 0.95)")
     g_gen.add_argument("--top-k", type=int, default=64, help="Top-k cutoff, 0 = disabled (default: 64)")
     g_gen.add_argument("--seed", type=int, default=42, help="PRNG seed (default: 42)")
     g_gen.add_argument("--reasoning", "--reasoning-effort", dest="reasoning",
-                       choices=("none", "low", "medium", "high", "xhigh"), default=None,
-                       help="Reasoning effort (default: none)")
+                       choices=("none", "off", "minimal", "low", "medium", "high", "xhigh", "max"), default="xhigh",
+                       help="Reasoning effort (default: xhigh)")
     g_gen.add_argument("--system", default=None, help="Optional system prompt")
     g_gen.add_argument("--raw", "--no-chat", dest="raw", action="store_true",
                        help="Send raw prompt without chat template")
+    g_gen.add_argument("--raw-tags", action="store_true", help="Print raw recipient/special tags without splitting thinking")
     g_gen.add_argument("--no-bos", action="store_true", help="Do not prepend <|begin_of_text|>")
     g_gen.add_argument("--profile", action="store_true", help="Print per-stage GPU timing breakdown")
     g_gen.add_argument("--print-ids", action="store_true", help="Print generated token IDs to stderr")
@@ -431,14 +463,20 @@ def build_parser() -> argparse.ArgumentParser:
     add_common_engine_args(p_srv, default_ctx=16384)
     p_srv.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
     p_srv.add_argument("--port", type=int, default=8080, help="TCP port (default: 8080)")
+    p_srv.add_argument("--reasoning", "--reasoning-effort", dest="reasoning",
+                       choices=("none", "off", "minimal", "low", "medium", "high", "xhigh", "max"), default="xhigh",
+                       help="Default reasoning effort when client omits it (default: xhigh)")
+    p_srv.add_argument("--temp", type=float, default=1.0, help="Default sampling temperature (default: 1.0)")
+    p_srv.add_argument("--top-p", type=float, default=0.95, help="Default nucleus top-p (default: 0.95)")
+    p_srv.add_argument("--top-k", type=int, default=64, help="Default top-k cutoff (default: 64)")
 
     # pi
     p_pi = sub.add_parser("pi", help="Start glimmer-server and launch the model inside the pi harness")
     add_common_engine_args(p_pi, default_ctx=16384)
-    p_pi.add_argument("--max-tokens", type=int, default=4096, help="Max output tokens advertised to pi (default: 4096)")
+    p_pi.add_argument("--max-tokens", type=int, default=8192, help="Max output tokens advertised to pi (default: 8192)")
     p_pi.add_argument("--thinking", "--reasoning", dest="thinking",
-                      choices=("off", "minimal", "low", "medium", "high", "xhigh", "max"), default=None,
-                      help="Initial pi thinking level")
+                      choices=("off", "minimal", "low", "medium", "high", "xhigh", "max"), default="xhigh",
+                      help="Initial pi thinking level (default: xhigh)")
     p_pi.add_argument("--no-tools", action="store_true", help="Pass --no-tools to pi (pure chat mode)")
     p_pi.add_argument("--host", default="127.0.0.1", help="Local server bind host (default: 127.0.0.1)")
     p_pi.add_argument("--port", type=int, default=0, help="Local server port (default: auto near 18080)")

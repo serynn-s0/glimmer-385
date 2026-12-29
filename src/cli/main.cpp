@@ -10,9 +10,83 @@
 #include <iostream>
 #include <memory>
 #include <string>
+#include <string_view>
+#include <unistd.h>
 #include <vector>
 
 namespace {
+
+std::string normalize_reasoning_effort(std::string re) {
+    if (re == "off") return "none";
+    if (re == "minimal") return "low";
+    if (re == "max") return "xhigh";
+    return re;
+}
+
+class CliReasoningSplitter {
+public:
+    explicit CliReasoningSplitter(bool enabled) : state_(enabled ? State::HEADER : State::PASSTHROUGH) {}
+
+    template <typename EmitFn>
+    void push(std::string_view piece, EmitFn&& emit) {
+        if (piece.empty()) return;
+        if (state_ == State::PASSTHROUGH) {
+            emit(false, piece);
+            return;
+        }
+        if (piece == "<|eom|>" || piece == "<|start|>") {
+            header_.clear();
+            state_ = State::HEADER;
+            return;
+        }
+        if (state_ == State::HEADER) {
+            if (piece == "<|message|>") {
+                const bool is_self = (header_.find("to=self") != std::string::npos);
+                header_.clear();
+                state_ = is_self ? State::REASONING : State::CONTENT;
+                return;
+            }
+            header_.append(piece);
+            const std::size_t msg_pos = header_.find("<|message|>");
+            if (msg_pos != std::string::npos) {
+                const bool is_self = (header_.substr(0, msg_pos).find("to=self") != std::string::npos);
+                std::string rest = header_.substr(msg_pos + 11);
+                header_.clear();
+                state_ = is_self ? State::REASONING : State::CONTENT;
+                if (!rest.empty()) emit(is_self, rest);
+                return;
+            }
+            if (header_.size() > 64) {
+                std::string fallback = std::move(header_);
+                header_.clear();
+                state_ = State::CONTENT;
+                emit(false, fallback);
+            }
+            return;
+        }
+        if (piece.find("<|eom|>") != std::string_view::npos ||
+            piece.find("<|start|>") != std::string_view::npos) {
+            header_.clear();
+            state_ = State::HEADER;
+            return;
+        }
+        emit(state_ == State::REASONING, piece);
+    }
+
+    template <typename EmitFn>
+    void flush(EmitFn&& emit) {
+        if (state_ == State::HEADER && !header_.empty()) {
+            std::string rem = std::move(header_);
+            header_.clear();
+            emit(false, rem);
+        }
+    }
+
+private:
+    enum class State { PASSTHROUGH, HEADER, REASONING, CONTENT };
+    State state_;
+    std::string header_;
+};
 
 void print_usage(const char* prog) {
     std::fprintf(stderr,
@@ -23,27 +97,28 @@ void print_usage(const char* prog) {
         "  --prompt <text>        Prompt text\n"
         "  --system <text>        Optional system prompt (enables chat template)\n"
         "  --chat                 Wrap --prompt in Muse Glimmer chat template\n"
-        "  --reasoning-effort <e> none|low|medium|high|xhigh (default: none;\n"
-        "                         none uses compact direct-answer assistant to=user template)\n"
+        "  --reasoning-effort <e> none|low|medium|high|xhigh (aliases: off,minimal,max; default: xhigh)\n"
         "  --no-bos               Do not prepend <|begin_of_text|>\n"
-        "  --max-tokens <n>       Maximum new tokens to generate (default: 64)\n"
-        "  --max-ctx <n>          KV cache capacity (default: 4096)\n"
-        "  --prefill-chunk <n>    Prefill chunk size 1..2048 (default: 512, 1024 w/ --npu-prefill)\n"
+        "  --max-tokens <n>       Maximum new tokens to generate (default: 4096)\n"
+        "  --max-ctx <n>          KV cache capacity (default: 16384)\n"
+        "  --prefill-chunk <n>    Prefill chunk size 1..2048 (default: 1024 w/ NPU, 512 GPU-only)\n"
         "  --kv-format fq4|q8     Global NoPE KV format (default: fq4)\n"
         "  --no-dflash            Disable DFlash-2 speculative decoding\n"
         "  --no-graph             Disable hipGraph capture for verify/draft decode\n"
-        "  --npu-prefill          Enable zero-copy Hybrid GPU+NPU prefill\n"
+        "  --npu-prefill          Enable zero-copy Hybrid GPU+NPU prefill (default: on)\n"
+        "  --no-npu-prefill       Disable Hybrid GPU+NPU prefill (GPU-only prefill)\n"
         "  --npu-kernels <dir>    Directory containing fq4_xstat_* NPU kernels\n"
         "  --npu-m-tile <128|256> NPU M-tile kernel variant (default: 256 if chunk>=768 else 128)\n"
         "  --npu-shapes <mlp|all> NPU shapes to offload (default: mlp, 0 PDI switches)\n"
         "  --npu-split <rows>     Override NPU rows per hybrid GEMM (0 = auto)\n"
-        "  --temp <f>             Sampling temperature (0 = greedy, default: 0)\n"
-        "  --top-p <f>            Nucleus top-p (default: 1.0)\n"
-        "  --top-k <n>            Top-k cutoff (0 = disabled, default: 0)\n"
+        "  --temp <f>             Sampling temperature (0 = greedy, default: 1.0)\n"
+        "  --top-p <f>            Nucleus top-p (default: 0.95)\n"
+        "  --top-k <n>            Top-k cutoff (0 = disabled, default: 64)\n"
         "  --seed <u64>           PRNG seed (default: 42)\n"
         "  --df-logit-scale <f>   Override DFlash-2 lm_head logit scale\n"
         "  --df-softcap <f>       Override DFlash-2 lm_head softcap\n"
         "  --mmap                 Use MMAP_READONLY instead of HSA SHARED_POOL\n"
+        "  --raw-tags             Print raw Muse recipient/special tags without splitting thinking\n"
         "  --print-ids            Print generated token IDs to stderr\n"
         "  --profile              Print per-stage timing breakdown\n",
         prog);
@@ -57,26 +132,31 @@ int main(int argc, char** argv) {
     std::string tok_path;
     std::string prompt;
     std::string system_prompt;
-    std::string reasoning_effort;
+    std::string reasoning_effort = "xhigh";
     std::string npu_kernels_dir;
     bool use_chat = false;
     bool add_bos = true;
-    int max_tokens = 64;
-    int max_ctx = 4096;
-    int prefill_chunk = 0;  // 0 = auto (1024 w/ --npu-prefill, 512 otherwise)
+    int max_tokens = 4096;
+    int max_ctx = 16384;
+    int prefill_chunk = 0;  // 0 = auto (1024 w/ NPU prefill, 512 GPU-only)
     auto kv_fmt = glimmer385::gpu::GlobalKvFormat::FQ4_GS32;
     bool use_dflash = true;
     bool use_graph = true;
-    bool use_npu_prefill = false;
+    bool use_npu_prefill = true;
+    bool npu_prefill_explicit = false;
     int npu_m_tile = 0;     // 0 = auto
     int npu_split = 0;
     auto npu_mode = glimmer385::NpuPrefillMode::MLP_ONLY;
     bool use_mmap = false;
+    bool raw_tags = false;
     bool print_ids = false;
     bool profile = false;
     float df_logit_scale = -1.0f;
     float df_softcap = -1.0f;
     glimmer385::SamplingParams sampling;
+    sampling.temperature = 1.0f;
+    sampling.top_p = 0.95f;
+    sampling.top_k = 64;
 
     try {
         for (int i = 1; i < argc; ++i) {
@@ -93,7 +173,7 @@ int main(int argc, char** argv) {
             else if (a == "--prompt") prompt = need_val("--prompt");
             else if (a == "--system") { system_prompt = need_val("--system"); use_chat = true; }
             else if (a == "--chat") use_chat = true;
-            else if (a == "--reasoning-effort") { reasoning_effort = need_val("--reasoning-effort"); use_chat = true; }
+            else if (a == "--reasoning-effort") { reasoning_effort = normalize_reasoning_effort(need_val("--reasoning-effort")); use_chat = true; }
             else if (a == "--no-bos") add_bos = false;
             else if (a == "--max-tokens") max_tokens = std::stoi(need_val("--max-tokens"));
             else if (a == "--max-ctx" || a == "--ctx") max_ctx = std::stoi(need_val("--ctx"));
@@ -108,7 +188,8 @@ int main(int argc, char** argv) {
                 }
             } else if (a == "--no-dflash") use_dflash = false;
             else if (a == "--no-graph") use_graph = false;
-            else if (a == "--npu-prefill") use_npu_prefill = true;
+            else if (a == "--npu-prefill" || a == "--npu") { use_npu_prefill = true; npu_prefill_explicit = true; }
+            else if (a == "--no-npu-prefill" || a == "--no-npu") { use_npu_prefill = false; npu_prefill_explicit = false; }
             else if (a == "--npu-kernels") npu_kernels_dir = need_val("--npu-kernels");
             else if (a == "--npu-m-tile") npu_m_tile = std::stoi(need_val("--npu-m-tile"));
             else if (a == "--npu-split") npu_split = std::stoi(need_val("--npu-split"));
@@ -127,6 +208,7 @@ int main(int argc, char** argv) {
             else if (a == "--df-logit-scale") df_logit_scale = std::stof(need_val("--df-logit-scale"));
             else if (a == "--df-softcap") df_softcap = std::stof(need_val("--df-softcap"));
             else if (a == "--mmap") use_mmap = true;
+            else if (a == "--raw-tags") raw_tags = true;
             else if (a == "--print-ids") print_ids = true;
             else if (a == "--profile") profile = true;
             else if (a == "-h" || a == "--help") { print_usage(argv[0]); return 0; }
@@ -146,17 +228,22 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (use_npu_prefill && use_mmap) {
-        std::fprintf(stderr, "[glimmer-cli] ERROR: --npu-prefill cannot be combined with --mmap (requires HSA SHARED_POOL zero-copy weights)\n");
-        return 2;
+        if (npu_prefill_explicit) {
+            std::fprintf(stderr, "[glimmer-cli] ERROR: --npu-prefill cannot be combined with --mmap (requires HSA SHARED_POOL zero-copy weights)\n");
+            return 2;
+        }
+        use_npu_prefill = false;
     }
-    if (prefill_chunk == 0) {
+    const bool auto_prefill_chunk = (prefill_chunk == 0);
+    if (auto_prefill_chunk) {
         prefill_chunk = use_npu_prefill ? 1024 : 512;
     }
     if (prefill_chunk < 1 || prefill_chunk > 2048) {
         std::fprintf(stderr, "[glimmer-cli] ERROR: --prefill-chunk must be in [1, 2048] (got %d)\n", prefill_chunk);
         return 2;
     }
-    if (npu_m_tile == 0) {
+    const bool auto_npu_m_tile = (npu_m_tile == 0);
+    if (auto_npu_m_tile) {
         npu_m_tile = (prefill_chunk >= 768) ? 256 : 128;
     }
     if (npu_m_tile != 128 && npu_m_tile != 256) {
@@ -196,19 +283,27 @@ int main(int argc, char** argv) {
 
         std::unique_ptr<glimmer385::HybridPrefillAdapter> hybrid_adapter;
         if (use_npu_prefill) {
-            glimmer385::HybridPrefillConfig npu_cfg;
-            npu_cfg.kernels_dir = npu_kernels_dir;
-            npu_cfg.mode = npu_mode;
-            npu_cfg.m_tile = npu_m_tile;
-            npu_cfg.min_m = 512;
-            npu_cfg.npu_split_override = npu_split;
-            hybrid_adapter = std::make_unique<glimmer385::HybridPrefillAdapter>(*npu_ctx, npu_cfg);
-            hybrid_adapter->warmup();
-            std::fprintf(stderr, "[glimmer-cli] Hybrid GPU+NPU prefill enabled: dir=%s kernels=%zu mode=%s m_tile=%d chunk=%d\n",
-                         hybrid_adapter->resolved_kernels_dir().c_str(),
-                         hybrid_adapter->loaded_kernel_count(),
-                         npu_mode == glimmer385::NpuPrefillMode::MLP_ONLY ? "mlp" : "all",
-                         npu_m_tile, prefill_chunk);
+            try {
+                glimmer385::HybridPrefillConfig npu_cfg;
+                npu_cfg.kernels_dir = npu_kernels_dir;
+                npu_cfg.mode = npu_mode;
+                npu_cfg.m_tile = npu_m_tile;
+                npu_cfg.min_m = 512;
+                npu_cfg.npu_split_override = npu_split;
+                hybrid_adapter = std::make_unique<glimmer385::HybridPrefillAdapter>(*npu_ctx, npu_cfg);
+                hybrid_adapter->warmup();
+                std::fprintf(stderr, "[glimmer-cli] Hybrid GPU+NPU prefill enabled: dir=%s kernels=%zu mode=%s m_tile=%d chunk=%d\n",
+                             hybrid_adapter->resolved_kernels_dir().c_str(),
+                             hybrid_adapter->loaded_kernel_count(),
+                             npu_mode == glimmer385::NpuPrefillMode::MLP_ONLY ? "mlp" : "all",
+                             npu_m_tile, prefill_chunk);
+            } catch (const std::exception& e) {
+                if (npu_prefill_explicit) throw;
+                std::fprintf(stderr, "[glimmer-cli] WARNING: Hybrid NPU prefill unavailable (%s); falling back to GPU-only prefill\n", e.what());
+                hybrid_adapter.reset();
+                use_npu_prefill = false;
+                if (auto_prefill_chunk) prefill_chunk = 512;
+            }
         }
 
         glimmer385::EngineConfig cfg;
@@ -237,9 +332,34 @@ int main(int argc, char** argv) {
             std::vector<int32_t> stops = {tok.eos_id()};
             if (tok.eot_id() >= 0 && tok.eot_id() != tok.eos_id()) stops.push_back(tok.eot_id());
 
-            std::fprintf(stderr, "[glimmer-cli] Prompt tokens: %zu (chunk=%d, dflash2=%s, npu_prefill=%s, graph=%s, kv=%s, temp=%.2f)\n",
+            const bool split_reasoning = use_chat && !raw_tags && !reasoning_effort.empty() && reasoning_effort != "none";
+            CliReasoningSplitter splitter(split_reasoning);
+            const bool stderr_tty = (::isatty(STDERR_FILENO) != 0);
+            bool in_thinking = false;
+
+            auto emit_piece = [&](bool is_r, std::string_view piece) {
+                if (is_r) {
+                    if (!in_thinking) {
+                        in_thinking = true;
+                        std::fprintf(stderr, "%s[thinking]\n", stderr_tty ? "\033[2m" : "");
+                    }
+                    std::fwrite(piece.data(), 1, piece.size(), stderr);
+                    std::fflush(stderr);
+                } else {
+                    if (in_thinking) {
+                        in_thinking = false;
+                        std::fprintf(stderr, "\n[/thinking]%s\n", stderr_tty ? "\033[0m" : "");
+                        std::fflush(stderr);
+                    }
+                    std::fwrite(piece.data(), 1, piece.size(), stdout);
+                    std::fflush(stdout);
+                }
+            };
+
+            std::fprintf(stderr, "[glimmer-cli] Prompt tokens: %zu (chunk=%d, dflash2=%s, npu_prefill=%s, reasoning=%s, graph=%s, kv=%s, temp=%.2f)\n",
                          prompt_ids.size(), prefill_chunk, engine.has_dflash2() ? "on" : "off",
                          use_npu_prefill ? "on" : "off",
+                         use_chat ? reasoning_effort.c_str() : "raw",
                          (use_graph && !profile) ? "on" : "off",
                          kv_fmt == glimmer385::gpu::GlobalKvFormat::FQ4_GS32 ? "fq4" : "q8",
                          sampling.temperature);
@@ -250,11 +370,15 @@ int main(int argc, char** argv) {
                 [&](int32_t id) {
                     if (!tok.is_eos(id)) {
                         const std::string piece = tok.decode_token(id, false);
-                        std::fwrite(piece.data(), 1, piece.size(), stdout);
-                        std::fflush(stdout);
+                        splitter.push(piece, emit_piece);
                     }
                     return true;
                 });
+            splitter.flush(emit_piece);
+            if (in_thinking) {
+                std::fprintf(stderr, "\n[/thinking]%s\n", stderr_tty ? "\033[0m" : "");
+                std::fflush(stderr);
+            }
             if (hybrid_adapter) {
                 pdi_switches = hybrid_adapter->queue_recreate_count() - rec_before;
                 engine.set_prefill_hook({});

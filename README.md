@@ -29,23 +29,23 @@ glimmer-385 download
 
 ### One-Shot Generation
 ```bash
-# Direct chat prompt (DFlash-2 speculative decoding + hipGraph enabled by default)
+# Direct chat prompt (DFlash-2 + Hybrid GPU+NPU prefill + xhigh reasoning + hipGraph enabled by default)
 glimmer-385 "Explain RDNA 3.5 wave32 WMMA in 3 bullets."
 
 # Control context, sampling, reasoning effort, KV cache format, and NPU prefill
 glimmer-385 run \
   --ctx 16384 \
-  --max-tokens 1024 \
-  --reasoning low \
+  --max-tokens 4096 \
+  --reasoning xhigh \
   --temp 1.0 --top-p 0.95 --top-k 64 \
   --kv fq4 \
   "Write a clean Python implementation of Dijkstra's algorithm using heapq."
 ```
 
 ### Launch Inside the `pi` Harness
-Starts a local `glimmer-server` in the background, registers the `glimmer-385` provider in `~/.pi/agent/models.json` with your exact context length, launches `pi`, and cleanly shuts down the server on exit:
+Starts a local `glimmer-server` in the background (with DFlash-2, Hybrid GPU+NPU prefill, and `xhigh` thinking on by default), registers the `glimmer-385` provider in `~/.pi/agent/models.json` with your exact context length, launches `pi`, and cleanly shuts down the server on exit:
 ```bash
-glimmer-385 pi --ctx 16384 --thinking low
+glimmer-385 pi
 ```
 Pass any extra `pi` flags directly (or after `--`), e.g. `glimmer-385 pi --ctx 32768 --no-tools -- -p "Summarize this repo"`.
 
@@ -59,14 +59,14 @@ Exposes `/v1/chat/completions`, `/v1/completions`, `/v1/models`, and `/health` w
 
 | Flag | Default | Description |
 | :--- | :---: | :--- |
-| `--ctx`, `--max-ctx <n>` | `8192` (`run`) / `16384` (`serve`, `pi`) | KV cache context length |
-| `--kv`, `--kv-format <fq4\|q8>` | `fq4` | Global NoPE KV cache quantization (39 SWA layers stay BF16) |
-| `--max-tokens <n>` | `1024` (`run`) / `4096` (`pi`) | Max output tokens |
+| `--ctx`, `--max-ctx <n>` | `16384` | KV cache context length |
+| `--kv`, `--kv-format <fq4\|q8>` | `fq4` | Global NoPE KV cache quantization (13 global layers; 39 SWA layers stay BF16) |
+| `--max-tokens <n>` | `4096` (`run`) / `8192` (`pi`) | Max output tokens |
 | `--temp <f>` / `--top-p <f>` / `--top-k <n>` | `1.0` / `0.95` / `64` | Sampling (`--temp 0` for deterministic greedy) |
-| `--reasoning <none\|low\|medium\|high\|xhigh>` | `none` | Muse Glimmer reasoning effort (`--thinking` in `pi`) |
-| `--prefill-chunk <n>` | `512` (or `1024` w/ `--npu`) | Prefill chunk size (`1..2048`) |
-| `--npu`, `--npu-prefill` | off | Enable zero-copy Hybrid GPU+NPU prefill (best under ~40 W sustained power) |
-| `--no-dflash` / `--no-graph` / `--mmap` | off | Disable DFlash-2 drafter, `hipGraph`, or HSA `SHARED_POOL` |
+| `--reasoning <none\|low\|medium\|high\|xhigh>` | `xhigh` | Muse Glimmer reasoning effort (`--thinking` in `pi`; aliases `off`, `minimal`, `max`) |
+| `--prefill-chunk <n>` | `1024` (or `512` w/ `--no-npu`) | Prefill chunk size (`1..2048`) |
+| `--no-npu`, `--no-npu-prefill` | on (Hybrid NPU) | Disable zero-copy Hybrid GPU+NPU prefill (GPU-only prefill) |
+| `--no-dflash` / `--no-graph` / `--mmap` | off (DFlash-2 & graph on) | Disable DFlash-2 drafter, `hipGraph`, or HSA `SHARED_POOL` |
 | `--model-dir` / `--model` / `--draft` / `--tokenizer` | auto | Override checkpoint/tokenizer paths (or set `GLIMMER385_MODEL_DIR`) |
 
 ---

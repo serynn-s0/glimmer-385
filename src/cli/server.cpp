@@ -790,15 +790,28 @@ struct ServerContext {
     glimmer385::GlimmerEngine& engine;
     glimmer385::HybridPrefillAdapter* hybrid = nullptr;
     bool npu_prefill = false;
+    std::string default_reasoning_effort = "xhigh";
+    glimmer385::SamplingParams default_sampling;
     std::mutex engine_mu{};
     std::atomic<uint64_t> req_seq{1};
 
     ServerContext(const glimmer385::Tokenizer& t,
                   glimmer385::GlimmerEngine& e,
                   glimmer385::HybridPrefillAdapter* h,
-                  bool npu)
-        : tok(t), engine(e), hybrid(h), npu_prefill(npu) {}
+                  bool npu,
+                  std::string def_re,
+                  glimmer385::SamplingParams def_sp)
+        : tok(t), engine(e), hybrid(h), npu_prefill(npu),
+          default_reasoning_effort(std::move(def_re)),
+          default_sampling(def_sp) {}
 };
+
+std::string normalize_reasoning_effort(std::string re) {
+    if (re == "off") return "none";
+    if (re == "minimal") return "low";
+    if (re == "max") return "xhigh";
+    return re;
+}
 
 std::string build_timings_json(const glimmer385::GenerationStats& st) {
     std::ostringstream oss;
@@ -839,13 +852,15 @@ std::string extract_message_content(const JsonValue& content_val) {
 }
 
 struct ParsedGenParams {
-    int max_tokens = 2048;
+    int max_tokens = 4096;
     glimmer385::SamplingParams sampling;
     bool stream = false;
     std::string reasoning_effort;
 };
 
-ParsedGenParams parse_gen_params(const JsonValue& root) {
+ParsedGenParams parse_gen_params(const JsonValue& root,
+                                 const std::string& default_reasoning_effort,
+                                 const glimmer385::SamplingParams& default_sampling) {
     constexpr double kMaxTokensLimit = 1000000.0;
     constexpr double kMaxTopKLimit = 1000000.0;
     constexpr double kMaxSeedLimit = 9007199254740992.0;  // 2^53 exact IEEE-754 integer
@@ -856,6 +871,8 @@ ParsedGenParams parse_gen_params(const JsonValue& root) {
                   "kMaxTopKLimit exceeds INT_MAX");
 
     ParsedGenParams p;
+    p.sampling = default_sampling;
+    p.reasoning_effort = default_reasoning_effort;
     const JsonValue* max_tok_v = root.get("max_completion_tokens");
     if (!max_tok_v || !max_tok_v->is_number()) {
         max_tok_v = root.get("max_tokens");
@@ -900,11 +917,7 @@ ParsedGenParams parse_gen_params(const JsonValue& root) {
         p.stream = v->b;
     }
     if (const auto* v = root.get("reasoning_effort"); v && v->is_string()) {
-        std::string re = v->str;
-        if (re == "off") re = "none";
-        else if (re == "minimal") re = "low";
-        else if (re == "max") re = "xhigh";
-        p.reasoning_effort = std::move(re);
+        p.reasoning_effort = normalize_reasoning_effort(v->str);
     }
     return p;
 }
@@ -1021,7 +1034,7 @@ void handle_chat_completions(int fd, ServerContext& srv, const HttpRequest& req)
     ParsedGenParams gp;
     std::string formatted;
     try {
-        gp = parse_gen_params(root);
+        gp = parse_gen_params(root, srv.default_reasoning_effort, srv.default_sampling);
         formatted = srv.tok.format_chat_messages(messages, gp.reasoning_effort);
     } catch (const std::exception& e) {
         send_json_error(fd, 400, "Bad Request", e.what());
@@ -1202,7 +1215,7 @@ void handle_completions(int fd, ServerContext& srv, const HttpRequest& req) {
 
     ParsedGenParams gp;
     try {
-        gp = parse_gen_params(root);
+        gp = parse_gen_params(root, srv.default_reasoning_effort, srv.default_sampling);
     } catch (const std::exception& e) {
         send_json_error(fd, 400, "Bad Request", e.what());
         return;
@@ -1440,12 +1453,17 @@ void print_usage(const char* prog) {
         "  --tokenizer <path>     tokenizer.json path (required)\n"
         "  --host <addr>          Bind address (default: 127.0.0.1)\n"
         "  --port <port>          TCP port (default: 8080)\n"
-        "  --max-ctx <n>          KV cache capacity (default: 4096)\n"
-        "  --prefill-chunk <n>    Prefill chunk size 1..2048 (default: 512, 1024 w/ --npu-prefill)\n"
+        "  --max-ctx <n>          KV cache capacity (default: 16384)\n"
+        "  --prefill-chunk <n>    Prefill chunk size 1..2048 (default: 1024 w/ NPU, 512 GPU-only)\n"
         "  --kv-format fq4|q8     Global NoPE KV format (default: fq4)\n"
+        "  --reasoning-effort <e> Default reasoning effort when request omits it (default: xhigh)\n"
+        "  --temp <f>             Default sampling temperature (default: 1.0)\n"
+        "  --top-p <f>            Default nucleus top-p (default: 0.95)\n"
+        "  --top-k <n>            Default top-k cutoff (default: 64)\n"
         "  --no-dflash            Disable DFlash-2 speculative decoding\n"
         "  --no-graph             Disable hipGraph capture for verify/draft decode\n"
-        "  --npu-prefill          Enable zero-copy Hybrid GPU+NPU prefill\n"
+        "  --npu-prefill          Enable zero-copy Hybrid GPU+NPU prefill (default: on)\n"
+        "  --no-npu-prefill       Disable Hybrid GPU+NPU prefill (GPU-only prefill)\n"
         "  --npu-kernels <dir>    Directory containing fq4_xstat_* NPU kernels\n"
         "  --npu-m-tile <128|256> NPU M-tile kernel variant (default: 256 if chunk>=768 else 128)\n"
         "  --npu-shapes <mlp|all> NPU shapes to offload (default: mlp, 0 PDI switches)\n"
@@ -1465,12 +1483,18 @@ int main(int argc, char** argv) {
     std::string host = "127.0.0.1";
     int port = 8080;
     std::string npu_kernels_dir;
-    int max_ctx = 4096;
+    std::string default_reasoning_effort = "xhigh";
+    glimmer385::SamplingParams default_sampling;
+    default_sampling.temperature = 1.0f;
+    default_sampling.top_p = 0.95f;
+    default_sampling.top_k = 64;
+    int max_ctx = 16384;
     int prefill_chunk = 0;
     auto kv_fmt = glimmer385::gpu::GlobalKvFormat::FQ4_GS32;
     bool use_dflash = true;
     bool use_graph = true;
-    bool use_npu_prefill = false;
+    bool use_npu_prefill = true;
+    bool npu_prefill_explicit = false;
     int npu_m_tile = 0;
     int npu_split = 0;
     auto npu_mode = glimmer385::NpuPrefillMode::MLP_ONLY;
@@ -1494,6 +1518,10 @@ int main(int argc, char** argv) {
             else if (a == "--port") port = std::stoi(need_val("--port"));
             else if (a == "--max-ctx" || a == "--ctx") max_ctx = std::stoi(need_val("--ctx"));
             else if (a == "--prefill-chunk") prefill_chunk = std::stoi(need_val("--prefill-chunk"));
+            else if (a == "--reasoning-effort") default_reasoning_effort = normalize_reasoning_effort(need_val("--reasoning-effort"));
+            else if (a == "--temp") default_sampling.temperature = std::stof(need_val("--temp"));
+            else if (a == "--top-p") default_sampling.top_p = std::stof(need_val("--top-p"));
+            else if (a == "--top-k") default_sampling.top_k = std::stoi(need_val("--top-k"));
             else if (a == "--kv-format") {
                 const std::string f = need_val("--kv-format");
                 if (f == "fq4") kv_fmt = glimmer385::gpu::GlobalKvFormat::FQ4_GS32;
@@ -1504,7 +1532,8 @@ int main(int argc, char** argv) {
                 }
             } else if (a == "--no-dflash") use_dflash = false;
             else if (a == "--no-graph") use_graph = false;
-            else if (a == "--npu-prefill") use_npu_prefill = true;
+            else if (a == "--npu-prefill" || a == "--npu") { use_npu_prefill = true; npu_prefill_explicit = true; }
+            else if (a == "--no-npu-prefill" || a == "--no-npu") { use_npu_prefill = false; npu_prefill_explicit = false; }
             else if (a == "--npu-kernels") npu_kernels_dir = need_val("--npu-kernels");
             else if (a == "--npu-m-tile") npu_m_tile = std::stoi(need_val("--npu-m-tile"));
             else if (a == "--npu-split") npu_split = std::stoi(need_val("--npu-split"));
@@ -1540,10 +1569,14 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (use_npu_prefill && use_mmap) {
-        std::fprintf(stderr, "[glimmer-server] ERROR: --npu-prefill cannot be combined with --mmap\n");
-        return 2;
+        if (npu_prefill_explicit) {
+            std::fprintf(stderr, "[glimmer-server] ERROR: --npu-prefill cannot be combined with --mmap\n");
+            return 2;
+        }
+        use_npu_prefill = false;
     }
-    if (prefill_chunk == 0) prefill_chunk = use_npu_prefill ? 1024 : 512;
+    const bool auto_prefill_chunk = (prefill_chunk == 0);
+    if (auto_prefill_chunk) prefill_chunk = use_npu_prefill ? 1024 : 512;
     if (prefill_chunk < 1 || prefill_chunk > 2048) {
         std::fprintf(stderr, "[glimmer-server] ERROR: --prefill-chunk must be in [1, 2048]\n");
         return 2;
@@ -1594,19 +1627,27 @@ int main(int argc, char** argv) {
 
         std::unique_ptr<glimmer385::HybridPrefillAdapter> hybrid_adapter;
         if (use_npu_prefill) {
-            glimmer385::HybridPrefillConfig npu_cfg;
-            npu_cfg.kernels_dir = npu_kernels_dir;
-            npu_cfg.mode = npu_mode;
-            npu_cfg.m_tile = npu_m_tile;
-            npu_cfg.min_m = 512;
-            npu_cfg.npu_split_override = npu_split;
-            hybrid_adapter = std::make_unique<glimmer385::HybridPrefillAdapter>(*npu_ctx, npu_cfg);
-            hybrid_adapter->warmup();
-            std::fprintf(stderr, "[glimmer-server] Hybrid GPU+NPU prefill ready: dir=%s kernels=%zu mode=%s m_tile=%d chunk=%d\n",
-                         hybrid_adapter->resolved_kernels_dir().c_str(),
-                         hybrid_adapter->loaded_kernel_count(),
-                         npu_mode == glimmer385::NpuPrefillMode::MLP_ONLY ? "mlp" : "all",
-                         npu_m_tile, prefill_chunk);
+            try {
+                glimmer385::HybridPrefillConfig npu_cfg;
+                npu_cfg.kernels_dir = npu_kernels_dir;
+                npu_cfg.mode = npu_mode;
+                npu_cfg.m_tile = npu_m_tile;
+                npu_cfg.min_m = 512;
+                npu_cfg.npu_split_override = npu_split;
+                hybrid_adapter = std::make_unique<glimmer385::HybridPrefillAdapter>(*npu_ctx, npu_cfg);
+                hybrid_adapter->warmup();
+                std::fprintf(stderr, "[glimmer-server] Hybrid GPU+NPU prefill ready: dir=%s kernels=%zu mode=%s m_tile=%d chunk=%d\n",
+                             hybrid_adapter->resolved_kernels_dir().c_str(),
+                             hybrid_adapter->loaded_kernel_count(),
+                             npu_mode == glimmer385::NpuPrefillMode::MLP_ONLY ? "mlp" : "all",
+                             npu_m_tile, prefill_chunk);
+            } catch (const std::exception& e) {
+                if (npu_prefill_explicit) throw;
+                std::fprintf(stderr, "[glimmer-server] WARNING: Hybrid NPU prefill unavailable (%s); falling back to GPU-only prefill\n", e.what());
+                hybrid_adapter.reset();
+                use_npu_prefill = false;
+                if (auto_prefill_chunk) prefill_chunk = 512;
+            }
         }
 
         glimmer385::EngineConfig cfg;
@@ -1625,7 +1666,8 @@ int main(int argc, char** argv) {
                 engine.set_prefill_hook(hybrid_adapter->make_hook());
             }
 
-            ServerContext srv{tok, engine, hybrid_adapter.get(), use_npu_prefill};
+            ServerContext srv{tok, engine, hybrid_adapter.get(), use_npu_prefill,
+                              default_reasoning_effort, default_sampling};
             FdGuard listen_guard(create_listen_socket(host, port));
 
             struct WorkerSlot {
@@ -1662,9 +1704,12 @@ int main(int argc, char** argv) {
                 }
             } pool(listen_guard);
 
-            std::fprintf(stderr, "[glimmer-server] Listening on http://%s:%d (dflash2=%s, npu_prefill=%s, max_ctx=%d, chunk=%d, max_workers=%zu)\n",
+            std::fprintf(stderr, "[glimmer-server] Listening on http://%s:%d (dflash2=%s, npu_prefill=%s, reasoning=%s, max_ctx=%d, chunk=%d, kv=%s, max_workers=%zu)\n",
                          host.c_str(), port, engine.has_dflash2() ? "on" : "off",
-                         use_npu_prefill ? "on" : "off", max_ctx, prefill_chunk, kMaxWorkers);
+                         use_npu_prefill ? "on" : "off", default_reasoning_effort.c_str(),
+                         max_ctx, prefill_chunk,
+                         kv_fmt == glimmer385::gpu::GlobalKvFormat::FQ4_GS32 ? "fq4" : "q8",
+                         kMaxWorkers);
             std::fflush(stderr);
 
             while (!g_shutdown.load(std::memory_order_relaxed)) {
